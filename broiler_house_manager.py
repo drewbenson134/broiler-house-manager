@@ -809,9 +809,7 @@ def render_header():
         opt_temp = OPTIMAL_TEMP[week]
         st.markdown(
             f"### Week {week} of {WEEKS} — {phase} phase  "
-            f"| Target temperature: **{opt_temp}°F**  "
-            f"| Target CP: **{OPTIMAL_CP[week]}%**  "
-            f"| Target ME: **{OPTIMAL_ME[week]} kcal/kg**"
+            f"| Target temperature: **{opt_temp}°F**"
         )
         st.progress(
             (week - 1) / WEEKS,
@@ -843,8 +841,6 @@ def render_input_sliders(week):
     Returns a dict of the current values.
     """
     opt_temp = OPTIMAL_TEMP[week]
-    opt_cp   = OPTIMAL_CP[week]
-    opt_me   = OPTIMAL_ME[week]
 
     st.subheader(f"Week {week} Management Decisions")
     st.markdown(
@@ -858,24 +854,23 @@ def render_input_sliders(week):
         temp = st.slider(
             "🌡️ House Temperature (°F)",
             min_value=60, max_value=100,
-            value=st.session_state.get(f"temp_w{week}", opt_temp),
+            value=st.session_state.get(f"temp_w{week}", 60),
             key=f"temp_w{week}",
-            help=f"Week {week} target: ~{opt_temp}°F. Age-appropriate temperature "
-                 "decreases by ~3°F/week as birds feather out. A temperature right for "
-                 "Week 1 can cause heat stress in Week 5–6.")
+            help="Age-appropriate temperature decreases by ~3°F/week as birds feather out. "
+                 "A temperature right for Week 1 can cause heat stress in Week 5–6.")
 
         humidity = st.slider(
             "💧 Relative Humidity (%)",
             min_value=30, max_value=90,
-            value=st.session_state.get(f"hum_w{week}", 55),
+            value=st.session_state.get(f"hum_w{week}", 30),
             key=f"hum_w{week}",
-            help="Target: 50–65 %. High humidity limits litter evaporation and "
-                 "amplifies heat stress. Low humidity dries respiratory mucosa.")
+            help="High humidity limits litter evaporation and amplifies heat stress. "
+                 "Low humidity dries respiratory mucosa.")
 
         ventilation = st.slider(
             "🌬️ Ventilation Rate (1 = minimal, 10 = maximum)",
             min_value=1, max_value=10,
-            value=st.session_state.get(f"vent_w{week}", 5),
+            value=st.session_state.get(f"vent_w{week}", 1),
             key=f"vent_w{week}",
             help="Ventilation removes ammonia, CO₂, and moisture — but also removes heat. "
                  "The ideal rate increases each week as metabolic heat and ammonia production grow.")
@@ -883,46 +878,43 @@ def render_input_sliders(week):
         stocking_density = st.slider(
             "🐓 Stocking Density (birds / m²)",
             min_value=10, max_value=40,
-            value=st.session_state.get(f"den_w{week}", 25),
+            value=st.session_state.get(f"den_w{week}", 10),
             key=f"den_w{week}",
             help="Industry range: 25–33 birds/m². "
                  "Drives welfare score, litter quality, ammonia, and economic output.")
 
     with col2:
         crude_protein = st.slider(
-            f"🧬 Crude Protein (%)  —  Week {week} target: {opt_cp} %",
+            "🧬 Crude Protein (%)",
             min_value=14, max_value=26,
-            value=st.session_state.get(f"cp_w{week}", opt_cp),
+            value=st.session_state.get(f"cp_w{week}", 14),
             key=f"cp_w{week}",
-            help=f"Phase target: {opt_cp} %. "
-                 "Too high → excess uric acid → wet litter → higher ammonia. "
+            help="Too high → excess uric acid → wet litter → higher ammonia. "
                  "Too low → amino acid deficiency → poor growth + weak immunity.")
 
         me_kcal = st.slider(
-            f"⚡ Metabolizable Energy (kcal / kg)  —  target: {opt_me}",
+            "⚡ Metabolizable Energy (kcal / kg)",
             min_value=2700, max_value=3300, step=25,
-            value=st.session_state.get(f"me_w{week}", opt_me),
+            value=st.session_state.get(f"me_w{week}", 2700),
             key=f"me_w{week}",
-            help=f"Phase target: {opt_me} kcal/kg. "
-                 "Energy drives growth rate. Below target, amino acids are burned as fuel "
+            help="Energy drives growth rate. Below optimal, amino acids are burned as fuel "
                  "rather than incorporated into muscle. Higher-energy diets cost more.")
 
         light_hours = st.slider(
             "💡 Light Hours (h / day)",
             min_value=8, max_value=23,
-            value=st.session_state.get(f"lh_w{week}", 17),
+            value=st.session_state.get(f"lh_w{week}", 8),
             key=f"lh_w{week}",
-            help="Target: 16–18 h/day. More hours = more feeding time; "
-                 "> 20 h causes sleep deprivation, elevated stress hormones, and leg problems.")
+            help="More hours = more feeding time; > 20 h causes sleep deprivation, "
+                 "elevated stress hormones, and leg problems.")
 
         light_lux = st.slider(
             "🔆 Light Intensity (lux)",
             min_value=5, max_value=50,
-            value=st.session_state.get(f"lux_w{week}", 20),
+            value=st.session_state.get(f"lux_w{week}", 5),
             key=f"lux_w{week}",
-            help="Target: 15–25 lux. High intensity (> 30 lux) increases activity, "
-                 "aggression, and fearfulness. Very low intensity (< 10 lux) prevents birds "
-                 "from locating feed and water.")
+            help="High intensity (> 30 lux) increases activity, aggression, and fearfulness. "
+                 "Very low intensity (< 10 lux) prevents birds from locating feed and water.")
 
     return {
         "temp":             temp,
