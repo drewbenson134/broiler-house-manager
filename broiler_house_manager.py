@@ -1,9 +1,17 @@
 """
-Broiler House Manager — Educational Simulation Game
-====================================================
-A Streamlit app that simulates commercial broiler chicken production
-over 6 weeks. Players adjust environmental and management variables
-each week and receive biologically accurate feedback on their decisions.
+Broiler House Manager v2 — Educational Simulation Game
+=======================================================
+Manage a commercial broiler flock from Day 1 to market weight (6 weeks).
+Adjust environmental and nutritional inputs each week and learn how your
+decisions interact across bird health, welfare, growth, and profitability.
+
+New in v2:
+  - Nutrition: Crude Protein % and Metabolizable Energy replace generic Feed Quality
+  - Lighting: hours per day + light intensity (lux) replace single slider
+  - Litter moisture is now CALCULATED from your inputs (not directly controlled)
+  - Ammonia concentration (ppm) added as a calculated output
+  - Delayed consequences: poor early management hurts later weeks
+  - Student feedback: well done / tradeoffs / biological principle / reflection question
 
 Run with:
     streamlit run broiler_house_manager.py
@@ -27,524 +35,821 @@ st.set_page_config(
 # SECTION 2: CONSTANTS
 # ============================================================
 
-# Total number of production weeks in the simulation
 WEEKS = 6
 
-# Optimal house temperature (°F) for each week of bird age.
-# Young chicks need ~90°F and cannot self-regulate body heat.
-# The optimal drops ~3°F per week as birds feather out.
+# Age-specific optimal house temperature (°F).
+# Chicks need ~90°F at placement; as feathering develops the target drops ~3°F/week.
+# A temperature appropriate at Week 1 becomes a HEAT STRESS risk by Week 5–6.
 OPTIMAL_TEMP = {1: 90, 2: 87, 3: 84, 4: 81, 5: 78, 6: 75}
 
-# Relative humidity sweet spot (%)
-HUMIDITY_OPTIMAL = (50, 65)
+# Phase-appropriate crude protein (%) targets.
+# Starter: high CP for rapid skeletal/muscle development.
+# Grower/Finisher: CP drops as maintenance needs dominate over lean accretion.
+OPTIMAL_CP = {1: 22, 2: 22, 3: 20, 4: 20, 5: 18, 6: 18}
 
-# Daily light hours sweet spot for broiler growth
-LIGHT_OPTIMAL = (16, 18)
+# Phase-appropriate metabolizable energy (kcal/kg) targets.
+OPTIMAL_ME = {1: 2950, 2: 2950, 3: 3050, 4: 3050, 5: 3100, 6: 3100}
 
-# Slider ranges — (min, max, default) per variable.
-# Defaults are set to near-optimal values so new players start reasonably.
-SLIDER_DEFAULTS = {
-    "temp":             (65, 100, 90),   # °F
-    "humidity":         (30,  90, 55),   # %
-    "ventilation":      ( 1,  10,  5),   # 1–10 scale
-    "litter_moisture":  (10,  50, 25),   # %
-    "stocking_density": (10,  40, 25),   # birds/m²
-    "feed_quality":     ( 1,  10,  7),   # 1–10 scale
-    "lighting":         ( 8,  23, 17),   # hours of light/day
-}
+# Industry-reference weekly body weight GAIN (kg/bird) for well-managed flocks.
+TARGET_GAIN = {1: 0.14, 2: 0.24, 3: 0.43, 4: 0.55, 5: 0.60, 6: 0.65}
+
+# Cumulative target body weight (kg) at end of each week.
+TARGET_BW = {1: 0.18, 2: 0.42, 3: 0.85, 4: 1.40, 5: 2.00, 6: 2.65}
+
+# Humidity target band (%).
+HUMIDITY_OPT = (50, 65)
 
 # ============================================================
 # SECTION 3: HELPER — CLAMP
 # ============================================================
 
 def clamp(value, lo, hi):
-    """Restrict a number to the range [lo, hi]."""
+    """Restrict a number to [lo, hi]."""
     return max(lo, min(hi, value))
 
 
 # ============================================================
-# SECTION 4: CALCULATION FUNCTIONS
+# SECTION 4: CORE SIMULATION — CALCULATED ENVIRONMENT
 # ============================================================
 
-def calc_bird_comfort(week, temp, humidity, litter_moisture, stocking_density):
+def calculate_litter_moisture(week, temp, humidity, ventilation,
+                               stocking_density, crude_protein):
     """
-    Bird Comfort Score (0–100).
+    Estimate litter moisture content (%).
 
-    Penalizes deviations from age-appropriate temperature, humidity
-    outside the optimal band, wet litter, and high stocking density.
+    Litter moisture is NOT directly controlled — it emerges from the
+    interaction of bird age, nutrition, stocking density, humidity,
+    ventilation, and temperature.
+
+    Target: < 25 %  |  Problematic: > 35 %  |  Critical: > 45 %
+
+    Biological drivers:
+      - Birds excrete ~2× their body weight in water per day (mainly urine).
+      - Uric acid in manure is hydrolysed to ammonia + CO2 + water by urease bacteria.
+      - Higher dietary CP → more uric acid → more urease substrate → wetter litter.
+      - Ventilation is the primary tool to evaporate that moisture.
+      - Humidity limits evaporation capacity.
+      - Warmer air holds more moisture and promotes faster evaporation.
     """
-    temp_opt = OPTIMAL_TEMP[week]
-    temp_dev = abs(temp - temp_opt)
+    # Base moisture rises as birds age and excrete more per m²
+    base = 18 + (week - 1) * 3.0            # 18 % week 1 → 33 % week 6
 
-    # Cold stress is more dangerous than heat stress for young chicks
-    # because they cannot yet thermoregulate effectively.
-    if week <= 2 and temp < temp_opt:
-        temp_penalty = clamp(temp_dev * 6, 0, 40)
+    # High ambient humidity limits evaporation from litter surface
+    humidity_effect = (humidity - 55) * 0.25  # neutral at 55 %
+
+    # Ventilation is the lever students have to dry litter
+    vent_effect = -(ventilation - 5) * 1.8    # each step above 5 removes ~1.8 % moisture
+
+    # Crowding increases excretion per unit floor area
+    density_effect = (stocking_density - 25) * 0.5
+
+    # Excess CP → excess uric acid excretion → urease reaction releases water
+    cp_effect = max(0, crude_protein - 20) * 0.6
+
+    # Warmer-than-optimal air accelerates surface evaporation
+    opt = OPTIMAL_TEMP[week]
+    temp_effect = -(temp - opt) * 0.15        # above optimal dries litter slightly
+
+    moisture = base + humidity_effect + vent_effect + density_effect + cp_effect + temp_effect
+    return round(clamp(moisture, 10, 60), 1)
+
+
+def calculate_ammonia(litter_moisture, temp, stocking_density,
+                      crude_protein, ventilation):
+    """
+    Estimate ammonia concentration (ppm) in house air.
+
+    Safe: < 10 ppm  |  Caution: 10–25 ppm  |  Dangerous: > 25 ppm  |  Critical: > 50 ppm
+
+    Biological drivers:
+      - Urease bacteria in litter break down uric acid to NH3.
+      - Reaction rate doubles roughly every 10 °C (Arrhenius effect).
+      - More birds → more uric acid substrate per m².
+      - Higher CP → more uric acid in manure.
+      - Ventilation physically removes NH3 from house air.
+    """
+    # Moisture is the master amplifier of urease activity
+    moisture_effect = max(0, litter_moisture - 15) * 0.7
+
+    # Temperature speeds urease reaction (Arrhenius approximation)
+    temp_effect = max(0, temp - 65) * 0.12
+
+    # More birds = more substrate
+    density_effect = (stocking_density / 20) * 3.0
+
+    # Higher CP = more uric acid excreted
+    cp_effect = max(0, crude_protein - 18) * 0.6
+
+    # Ventilation dilutes and exhausts ammonia from the house
+    vent_reduction = ventilation * 2.5
+
+    ppm = moisture_effect + temp_effect + density_effect + cp_effect - vent_reduction
+    return round(clamp(ppm, 0, 80), 1)
+
+
+def calculate_heat_stress(week, temp, humidity):
+    """
+    Return (risk_label, stress_score 0–100).
+
+    Older birds are LESS tolerant of heat because:
+      - Increased metabolic heat production (faster growth rate)
+      - Decreased surface-area-to-body-mass ratio
+    High humidity compounds heat stress by limiting evaporative cooling.
+    """
+    opt = OPTIMAL_TEMP[week]
+    # Tolerance window narrows as birds grow and metabolic rate increases
+    tolerance = max(3, 6 - (week - 1) * 0.5)   # 6 °F in week 1, ~3.5 °F in week 6
+
+    excess = temp - (opt + tolerance)
+    if excess <= 0:
+        return "None", 0.0
+
+    # Humidity multiplier: each % above 65 reduces evaporative cooling efficiency
+    humidity_factor = 1.0 + max(0, humidity - 65) * 0.02
+    score = excess * 10 * humidity_factor
+    score = min(score, 100.0)
+
+    if score < 20:
+        label = "Mild"
+    elif score < 50:
+        label = "Moderate"
     else:
-        temp_penalty = clamp(temp_dev * 4, 0, 40)
+        label = "Severe"
 
-    # Humidity outside 50–65 % hurts respiratory health and litter quality.
-    if humidity < HUMIDITY_OPTIMAL[0]:
-        humidity_penalty = clamp((HUMIDITY_OPTIMAL[0] - humidity) * 0.8, 0, 30)
-    elif humidity > HUMIDITY_OPTIMAL[1]:
-        humidity_penalty = clamp((humidity - HUMIDITY_OPTIMAL[1]) * 1.0, 0, 30)
+    return label, round(score, 1)
+
+
+# ============================================================
+# SECTION 5: CORE SIMULATION — BIRD PERFORMANCE
+# ============================================================
+
+def calculate_growth(week, temp, stocking_density, crude_protein, me_kcal,
+                     light_hours, ammonia_ppm, heat_stress_score, stress_index):
+    """
+    Return (actual_gain_kg, pct_of_target).
+
+    Growth is limited by the weakest link — nutrition, environment,
+    health, or cumulative stress from earlier weeks.
+    """
+    target = TARGET_GAIN[week]
+    opt = OPTIMAL_TEMP[week]
+    temp_dev = abs(temp - opt)
+
+    # Cold stress in brooding phase has a steeper growth penalty
+    if week <= 2 and temp < opt:
+        temp_factor = max(0.5, 1.0 - temp_dev * 0.04)
     else:
-        humidity_penalty = 0.0
+        temp_factor = max(0.5, 1.0 - temp_dev * 0.025)
 
-    # Wet litter harbors bacteria and produces ammonia.
-    litter_penalty = clamp((litter_moisture - 25) * 0.5, 0, 15)
+    # Protein-energy balance: both under- and over-supply limit lean growth
+    opt_cp = OPTIMAL_CP[week]
+    opt_me = OPTIMAL_ME[week]
+    cp_factor = max(0.7, 1.0 - abs(crude_protein - opt_cp) * 0.025)
+    me_factor = max(0.75, min(1.05, me_kcal / opt_me))
 
-    # Crowding prevents birds from reaching feed/water and increases aggression.
-    density_penalty = clamp((stocking_density - 30) * 0.5, 0, 15)
-
-    comfort = 100 - temp_penalty - humidity_penalty - litter_penalty - density_penalty
-    return clamp(comfort, 0, 100)
-
-
-def calc_ammonia_risk(litter_moisture, ventilation, stocking_density, humidity):
-    """
-    Ammonia Risk: 'Low', 'Medium', or 'High'.
-
-    Ammonia is produced by bacterial decomposition of uric acid in litter.
-    High moisture, poor ventilation, and dense flocks all increase ammonia.
-    """
-    score = (
-        (litter_moisture - 15) * 0.5
-        + max(0, stocking_density - 20) * 0.3
-        + max(0, 5 - ventilation) * 3.0
-    )
-
-    if score < 15:
-        return "Low"
-    elif score < 30:
-        return "Medium"
+    # Adequate light is needed for feeding time; too much causes sleep deprivation
+    if light_hours < 16:
+        light_factor = 0.92
+    elif light_hours > 20:
+        light_factor = 0.97
     else:
-        return "High"
+        light_factor = 1.0
+
+    # Ammonia above 10 ppm impairs gut function and immune activation diverts energy
+    ammonia_factor = max(0.6, 1.0 - max(0, ammonia_ppm - 10) * 0.006)
+
+    # Crowding limits access to feeders and drinkers
+    density_factor = max(0.75, 1.0 - max(0, stocking_density - 25) * 0.012)
+
+    # Heat stress redirects blood flow away from the GI tract, reducing absorption
+    heat_factor = max(0.65, 1.0 - heat_stress_score * 0.005)
+
+    # Cumulative stress from previous weeks causes lasting growth retardation
+    stress_factor = max(0.75, 1.0 - stress_index * 0.15)
+
+    actual = (target * temp_factor * cp_factor * me_factor *
+              light_factor * ammonia_factor * density_factor *
+              heat_factor * stress_factor)
+
+    return round(actual, 3), round((actual / target) * 100, 1)
 
 
-def calc_growth_score(feed_quality, lighting, comfort_score, ammonia_risk):
+def calculate_fcr(week, gain_pct, ammonia_ppm, crude_protein,
+                  me_kcal, heat_stress_score, stocking_density):
     """
-    Growth Score (0–100).
+    Feed Conversion Ratio (kg feed / kg gain). Lower = better.
 
-    Growth is maximized by good feed, adequate light for feeding time,
-    comfortable conditions, and low ammonia exposure.
+    Stressed birds use feed energy for thermoregulation, immune function,
+    and tissue repair instead of muscle deposition.
     """
-    feed_component = feed_quality * 5  # 0–50 pts from feed quality
+    # Industry base FCR rises slightly each week as maintenance needs grow
+    base = {1: 1.40, 2: 1.50, 3: 1.60, 4: 1.65, 5: 1.70, 6: 1.75}[week]
 
-    # Broilers need roughly 16–18 h of light to eat enough; more causes sleep deprivation.
-    if lighting < LIGHT_OPTIMAL[0]:
-        light_penalty = clamp((LIGHT_OPTIMAL[0] - lighting) * 3, 0, 20)
-    elif lighting > LIGHT_OPTIMAL[1]:
-        light_penalty = clamp((lighting - LIGHT_OPTIMAL[1]) * 2, 0, 20)
+    # Growth inefficiency directly worsens FCR
+    growth_pen = max(0, (100 - gain_pct) / 100 * 0.35)
+
+    # Immune activation from ammonia is energetically expensive
+    ammonia_pen = max(0, ammonia_ppm - 10) * 0.004
+
+    # Heat stress: panting and thermoregulation burn calories
+    heat_pen = heat_stress_score * 0.003
+
+    # Protein–energy imbalance reduces conversion efficiency
+    opt_cp = OPTIMAL_CP[week]
+    opt_me = OPTIMAL_ME[week]
+    pe_pen = (abs(crude_protein - opt_cp) * 0.015
+              + max(0, (opt_me - me_kcal) / 100) * 0.02)
+
+    # Overcrowding lowers average feed access and increases competition
+    density_pen = max(0, (stocking_density - 30) * 0.008)
+
+    fcr = base + growth_pen + ammonia_pen + heat_pen + pe_pen + density_pen
+    return clamp(round(fcr, 2), 1.3, 3.0)
+
+
+def calculate_footpad_risk(litter_moisture, ammonia_ppm, wet_litter_weeks):
+    """
+    Return (risk_label, score) for Footpad Dermatitis (FPD).
+
+    FPD is caused by prolonged contact with wet, ammonia-rich litter.
+    It develops progressively — early wet litter sensitizes tissue and
+    amplifies risk in later weeks (a key 'delayed consequence').
+
+    Low: < 10  |  Moderate: 10–25  |  High: > 25
+    """
+    # Current-week conditions
+    current = (max(0, litter_moisture - 22) * 1.2
+               + max(0, ammonia_ppm - 15) * 0.4)
+
+    # History multiplier: already-damaged tissue is far more susceptible
+    history_penalty = wet_litter_weeks * 4.0
+
+    score = current + history_penalty
+
+    if score < 10:
+        label = "Low"
+    elif score < 25:
+        label = "Moderate"
     else:
-        light_penalty = 0
+        label = "High"
 
-    ammonia_penalty = {"Low": 0, "Medium": 8, "High": 20}[ammonia_risk]
-
-    comfort_component = comfort_score * 0.3  # 0–30 pts from overall comfort
-
-    growth = feed_component + comfort_component - light_penalty - ammonia_penalty
-    return clamp(growth, 0, 100)
+    return label, round(score, 1)
 
 
-def calc_fcr(feed_quality, comfort_score, ammonia_risk, stocking_density):
+def calculate_mortality(week, temp, stocking_density, ammonia_ppm,
+                         litter_moisture, heat_stress_score,
+                         stress_index, high_ammonia_weeks):
     """
-    Feed Conversion Ratio (1.4–2.5). Lower FCR = less feed per kg of gain = better.
+    Weekly mortality risk (%). Baseline in good conditions: ~0.4 %/week.
 
-    Efficient birds in good conditions convert feed well;
-    stressed birds burn calories maintaining body temperature and fighting disease.
+    Delayed consequence: prior weeks of high ammonia impair respiratory
+    immunity, making birds more vulnerable to secondary infections.
     """
-    ammonia_pen = {"Low": 0.0, "Medium": 0.1, "High": 0.2}[ammonia_risk]
-    density_pen = max(0, (stocking_density - 30) * 0.01)
+    opt = OPTIMAL_TEMP[week]
+    temp_dev = abs(temp - opt)
 
-    fcr = (
-        2.5
-        - (feed_quality - 1) / 9 * 0.6   # better feed → lower FCR
-        - comfort_score / 100 * 0.3       # more comfort → lower FCR
-        + ammonia_pen
-        + density_pen
-    )
-    return round(clamp(fcr, 1.4, 2.5), 2)
+    # Young chicks have higher cold-mortality sensitivity
+    if week <= 2 and temp < opt:
+        temp_mort = (temp_dev / 8) ** 2 * 2.5
+    else:
+        temp_mort = (temp_dev / 10) ** 2 * 2.0
+
+    density_mort   = max(0, ((stocking_density - 25) / 15) ** 2 * 1.5)
+    ammonia_mort   = max(0, ammonia_ppm - 10) * 0.025
+    litter_mort    = max(0, (litter_moisture - 30) * 0.06)
+    heat_mort      = heat_stress_score * 0.012
+
+    # Delayed: each prior high-ammonia week compromises respiratory cilia
+    respiratory_pen = high_ammonia_weeks * 0.08
+
+    stress_mort     = stress_index * 0.15
+
+    total = (0.4 + temp_mort + density_mort + ammonia_mort
+             + litter_mort + heat_mort + respiratory_pen + stress_mort)
+    return clamp(round(total, 2), 0.1, 15.0)
 
 
-def calc_mortality_risk(week, temp, stocking_density, ammonia_risk, litter_moisture):
+def calculate_welfare_score(week, temp, stocking_density, ammonia_ppm,
+                              litter_moisture, heat_stress_score, fpd_score,
+                              light_hours, light_lux):
     """
-    Weekly Mortality Risk (%). Typical commercial flocks see 0.3–0.5 %/week.
-    Extremes in temperature, density, and air quality can spike this dramatically.
+    Welfare Score (0–100). Integrates the five freedoms:
+      freedom from discomfort (temp, litter), freedom from pain (FPD),
+      freedom from disease (ammonia, immunity), freedom to express behaviour
+      (density, light), freedom from fear/distress (light intensity).
     """
-    base = 0.5
-    temp_opt = OPTIMAL_TEMP[week]
-    temp_dev = abs(temp - temp_opt)
+    score = 100.0
 
-    # Nonlinear: small deviations are tolerated; large ones are lethal.
-    temp_mortality = (temp_dev / 10) ** 2 * 2.0
+    # Thermal comfort
+    temp_dev = abs(temp - OPTIMAL_TEMP[week])
+    score -= clamp(temp_dev * 2.5, 0, 25)
 
-    # Density crowding stresses birds and spreads disease rapidly.
-    density_mortality = max(0, ((stocking_density - 25) / 15) ** 2 * 1.5)
+    # Space allowance is the dominant welfare determinant in broiler systems
+    score -= clamp(((stocking_density - 20) / 20) * 45, 0, 45)
 
-    ammonia_mortality = {"Low": 0.0, "Medium": 0.5, "High": 1.5}[ammonia_risk]
+    # Ammonia causes pain (corneal damage), reduces feed intake and immunity
+    score -= clamp(max(0, ammonia_ppm - 5) * 0.6, 0, 30)
 
-    # Very wet litter leads to systemic infections via hock and footpad lesions.
-    litter_mortality = max(0, (litter_moisture - 30) * 0.05)
+    # Footpad lesions are a direct welfare indicator used in certification schemes
+    score -= clamp(fpd_score * 0.5, 0, 20)
 
-    mortality = base + temp_mortality + density_mortality + ammonia_mortality + litter_mortality
-    return round(clamp(mortality, 0.1, 10.0), 2)
+    # Heat stress triggers panting, ataxia, and death at extremes
+    score -= clamp(heat_stress_score * 0.25, 0, 15)
+
+    # Light: too dim = can't express behaviour; too bright = aggression + stress
+    if light_lux < 10:
+        score -= (10 - light_lux) * 0.5
+    elif light_lux > 30:
+        score -= (light_lux - 30) * 0.3
+
+    # Extended photoperiod denies rest; linked to leg disorders
+    if light_hours > 20:
+        score -= (light_hours - 20) * 1.0
+
+    return clamp(round(score, 1), 0, 100)
 
 
-def calc_welfare_score(comfort_score, ammonia_risk, stocking_density):
+def calculate_economics(week, gain_kg, fcr, mortality_pct, stocking_density,
+                          temp, ventilation, me_kcal, cumulative_birds_lost):
     """
-    Animal Welfare Score (0–100).
+    Return (weekly_profit, revenue, feed_cost, energy_cost) per 1,000 initial birds.
 
-    Integrates physical comfort, air quality, and space allowance.
-    Comfort is the primary driver (0–100); density and ammonia apply penalties.
-    High density is especially penalized because EU/industry benchmarks
-    tie welfare closely to space per bird.
+    Economics forces students to confront the density/welfare tradeoff:
+    high density boosts flock output but drives up FCR, mortality, and
+    treatment costs that erode the profit advantage.
     """
-    # Comfort is the foundation — a perfectly managed environment scores 100.
-    comfort_contribution = comfort_score  # 0–100 pts
+    # Surviving birds this week
+    surviving_frac = max(0, 1.0 - cumulative_birds_lost / 100)
+    n_birds = 1000 * surviving_frac
 
-    # Density penalty ramps up above 20 birds/m²; max 50-pt penalty at 40 birds/m².
-    density_penalty = clamp(((stocking_density - 20) / 20) * 50, 0, 50)
+    total_gain_kg = gain_kg * n_birds
 
-    ammonia_pen = {"Low": 0, "Medium": 15, "High": 40}[ammonia_risk]
+    # Live-weight market price (simplified, $/kg)
+    market_price = 1.20
+    revenue = total_gain_kg * market_price
 
-    welfare = comfort_contribution - density_penalty - ammonia_pen
-    return clamp(welfare, 0, 100)
+    # Feed cost: higher-energy diets cost more per kg
+    feed_price = 0.30 + (me_kcal - 2900) / 200 * 0.04   # $0.30–$0.42/kg
+    feed_cost = fcr * total_gain_kg * feed_price
+
+    # Energy (heating/cooling): deviating from optimal temp costs money
+    opt = OPTIMAL_TEMP[week]
+    temp_dev = abs(temp - opt)
+    energy_cost = temp_dev * 0.8 + ventilation * 0.5
+
+    profit = revenue - feed_cost - energy_cost
+    return (round(profit, 2), round(revenue, 2),
+            round(feed_cost, 2), round(energy_cost, 2))
 
 
-def calc_profit(growth_score, fcr, mortality_risk):
+# ============================================================
+# SECTION 6: MASTER CALCULATION — RUNS ALL FUNCTIONS IN ORDER
+# ============================================================
+
+def calculate_all_outputs(week, temp, humidity, ventilation, stocking_density,
+                           crude_protein, me_kcal, light_hours, light_lux,
+                           stress_index, wet_litter_weeks, high_ammonia_weeks,
+                           cumulative_birds_lost):
     """
-    Estimated Profit ($ per 1,000 birds for the week).
+    Call every calculation function in the correct dependency order and
+    return a single dict of all outputs for this week.
 
-    Higher growth → more saleable weight.
-    Lower FCR → less feed cost.
-    Lower mortality → more birds survive to market.
-    Typical profitable range: $100–$350 in a given week.
+    Dependency chain:
+      litter_moisture → ammonia → heat_stress → growth → fcr
+                    → footpad_risk → mortality → welfare → economics
     """
-    profit = growth_score * 1.5 + (2.5 - fcr) * 80 - mortality_risk * 15
-    return round(clamp(profit, -100, 400), 2)
+    litter_moisture = calculate_litter_moisture(
+        week, temp, humidity, ventilation, stocking_density, crude_protein)
 
+    ammonia_ppm = calculate_ammonia(
+        litter_moisture, temp, stocking_density, crude_protein, ventilation)
 
-def calculate_all_outputs(week, temp, humidity, ventilation,
-                          litter_moisture, stocking_density,
-                          feed_quality, lighting):
-    """
-    Master calculation function. Runs all outputs in the correct dependency order
-    (comfort and ammonia_risk are needed by several downstream calculations).
+    heat_label, heat_score = calculate_heat_stress(week, temp, humidity)
 
-    Returns a dict with keys:
-        comfort, ammonia_risk, growth, fcr, mortality, welfare, profit
-    """
-    comfort = calc_bird_comfort(week, temp, humidity, litter_moisture, stocking_density)
-    ammonia = calc_ammonia_risk(litter_moisture, ventilation, stocking_density, humidity)
-    growth  = calc_growth_score(feed_quality, lighting, comfort, ammonia)
-    fcr     = calc_fcr(feed_quality, comfort, ammonia, stocking_density)
-    mort    = calc_mortality_risk(week, temp, stocking_density, ammonia, litter_moisture)
-    welfare = calc_welfare_score(comfort, ammonia, stocking_density)
-    profit  = calc_profit(growth, fcr, mort)
+    gain_kg, gain_pct = calculate_growth(
+        week, temp, stocking_density, crude_protein, me_kcal,
+        light_hours, ammonia_ppm, heat_score, stress_index)
+
+    fcr = calculate_fcr(
+        week, gain_pct, ammonia_ppm, crude_protein, me_kcal,
+        heat_score, stocking_density)
+
+    fpd_label, fpd_score = calculate_footpad_risk(
+        litter_moisture, ammonia_ppm, wet_litter_weeks)
+
+    mortality = calculate_mortality(
+        week, temp, stocking_density, ammonia_ppm, litter_moisture,
+        heat_score, stress_index, high_ammonia_weeks)
+
+    welfare = calculate_welfare_score(
+        week, temp, stocking_density, ammonia_ppm, litter_moisture,
+        heat_score, fpd_score, light_hours, light_lux)
+
+    profit, revenue, feed_cost, energy_cost = calculate_economics(
+        week, gain_kg, fcr, mortality, stocking_density,
+        temp, ventilation, me_kcal, cumulative_birds_lost)
+
+    # Protein-to-energy balance score (0–100; 100 = perfectly matched)
+    cp_ratio = crude_protein / OPTIMAL_CP[week]
+    me_ratio  = me_kcal / OPTIMAL_ME[week]
+    pe_balance = round(clamp(100 - abs(cp_ratio - me_ratio) * 200, 0, 100), 1)
 
     return {
-        "comfort":     round(comfort, 1),
-        "ammonia":     ammonia,
-        "growth":      round(growth, 1),
-        "fcr":         fcr,
-        "mortality":   mort,
-        "welfare":     round(welfare, 1),
-        "profit":      profit,
+        "litter_moisture": litter_moisture,
+        "ammonia_ppm":     ammonia_ppm,
+        "heat_stress":     heat_label,
+        "heat_score":      heat_score,
+        "gain_kg":         gain_kg,
+        "gain_pct":        gain_pct,
+        "fcr":             fcr,
+        "fpd_risk":        fpd_label,
+        "fpd_score":       fpd_score,
+        "mortality":       mortality,
+        "welfare":         welfare,
+        "pe_balance":      pe_balance,
+        "profit":          profit,
+        "revenue":         revenue,
+        "feed_cost":       feed_cost,
+        "energy_cost":     energy_cost,
     }
 
 
 # ============================================================
-# SECTION 5: BIOLOGICAL FEEDBACK FUNCTIONS
+# SECTION 7: CUMULATIVE STATE UPDATE
 # ============================================================
-# Each function returns a list of (severity, message) tuples.
-# severity is one of: "good", "warning", "error"
-# These are aggregated by get_all_feedback() and displayed after each week.
 
-def feedback_temperature(week, temp):
-    msgs = []
+def update_cumulative_state(week, outputs, inputs):
+    """
+    After each week, update the persistent stress trackers in session state.
+    These create the 'delayed consequences' mechanic.
+    """
+    lm  = outputs["litter_moisture"]
+    nh3 = outputs["ammonia_ppm"]
+    hs  = outputs["heat_score"]
+
+    # Build up the stress index — affects growth potential in future weeks
+    delta = 0.0
+    if nh3 > 25:    delta += 0.06
+    elif nh3 > 15:  delta += 0.03
+    if lm > 35:     delta += 0.04
+    elif lm > 28:   delta += 0.02
+    if hs > 30:     delta += 0.05
+    elif hs > 15:   delta += 0.02
+
     opt = OPTIMAL_TEMP[week]
-    dev = temp - opt
+    if abs(inputs["temp"] - opt) > 10:
+        delta += 0.04
 
-    if week <= 2 and temp < 88:
-        msgs.append(("error",
-            f"🚨 Cold stress detected (Week {week}, {temp}°F). Chicks under 2 weeks "
-            "cannot thermoregulate. Below 88°F causes huddling, reduced feed intake, "
-            "and elevated mortality. They will pile on top of each other, risking smothering."))
-    elif week <= 2 and temp < 84:
-        msgs.append(("error",
-            f"🚨 Severe chilling (Week {week}, {temp}°F). Young chicks exposed to "
-            "temperatures this low face acute hypothermia. Mortality will spike significantly."))
+    st.session_state.stress_index = clamp(
+        st.session_state.stress_index + delta, 0, 0.5)
 
-    if week >= 4 and temp > 85:
-        msgs.append(("warning",
-            f"⚠️ Heat stress risk (Week {week}, {temp}°F). Birds older than 3 weeks need "
-            "cooler environments as their metabolic rate increases. Excess heat suppresses "
-            "feed intake, growth, and immune function."))
+    if lm > 30:
+        st.session_state.wet_litter_weeks += 1
 
-    if temp > 95:
-        msgs.append(("error",
-            f"🚨 Dangerous heat ({temp}°F). Birds will pant heavily (open-mouth breathing), "
-            "experience respiratory alkalosis, and face heat stroke. This temperature can "
-            "cause mass mortality within hours."))
+    if nh3 > 25:
+        st.session_state.high_ammonia_weeks += 1
 
-    if abs(dev) <= 2:
-        msgs.append(("good",
-            f"✅ Temperature is optimal for Week {week} ({temp}°F, target {opt}°F). "
-            "Birds are in their thermoneutral zone — energy is directed toward growth "
-            "rather than temperature regulation."))
-
-    return msgs
-
-
-def feedback_humidity(humidity):
-    msgs = []
-
-    if humidity < 40:
-        msgs.append(("warning",
-            f"⚠️ Very low humidity ({humidity}%). Dry air desiccates the birds' respiratory "
-            "mucosa, impairing the ciliary escalator that clears pathogens. Dust levels rise, "
-            "increasing risk of chronic respiratory disease."))
-    elif humidity > 70:
-        msgs.append(("warning",
-            f"⚠️ High humidity ({humidity}%). Evaporative cooling becomes ineffective, "
-            "heat stress worsens, and litter retains more moisture — creating ideal "
-            "conditions for ammonia-producing bacteria and coccidiosis."))
-    elif HUMIDITY_OPTIMAL[0] <= humidity <= HUMIDITY_OPTIMAL[1]:
-        msgs.append(("good",
-            f"✅ Humidity is in the optimal range ({humidity}%, target 50–65%). "
-            "Respiratory health is supported and litter moisture is easier to manage."))
-
-    return msgs
-
-
-def feedback_ventilation(week, temp, ventilation):
-    msgs = []
-    opt = OPTIMAL_TEMP[week]
-
-    if ventilation < 3:
-        msgs.append(("error",
-            f"🚨 Critically low ventilation (rate: {ventilation}/10). Ammonia and CO₂ "
-            "are accumulating. Chronic ammonia above 25 ppm destroys respiratory cilia, "
-            "causing airsacculitis and corneal damage (blindness). Birds cannot escape "
-            "the contaminated air."))
-
-    if ventilation >= 8 and week == 1:
-        msgs.append(("warning",
-            "⚠️ High ventilation rate in Week 1. Young chicks are highly susceptible to "
-            "drafts and chilling. Use minimum ventilation with careful heat supplementation "
-            "during the brooding phase."))
-
-    if ventilation >= 7 and temp < (opt - 3):
-        msgs.append(("warning",
-            f"⚠️ High ventilation ({ventilation}/10) is removing heat faster than the "
-            f"house can maintain target temperature ({opt}°F). Consider reducing ventilation "
-            "or increasing heater output to prevent cold stress."))
-
-    if 4 <= ventilation <= 7 and week > 1:
-        msgs.append(("good",
-            f"✅ Ventilation rate ({ventilation}/10) is providing good air exchange without "
-            "excessive heat loss. This balance helps control ammonia while maintaining "
-            "bird comfort."))
-
-    return msgs
-
-
-def feedback_litter(litter_moisture, ventilation):
-    msgs = []
-
-    if litter_moisture > 40:
-        msgs.append(("error",
-            f"🚨 Critically wet litter ({litter_moisture}%). Birds are walking in soaked "
-            "substrate. Footpad dermatitis (painful ulcers on the foot pads) and hock burn "
-            "will be widespread. Systemic infections from skin lesions significantly increase "
-            "mortality."))
-    elif litter_moisture > 35 and ventilation < 4:
-        msgs.append(("error",
-            f"🚨 Wet litter ({litter_moisture}%) combined with poor ventilation (rate: "
-            f"{ventilation}/10) creates an ammonia crisis. Bacterial decomposition of "
-            "uric acid is generating dangerous levels of NH₃, causing respiratory damage "
-            "and footpad dermatitis."))
-    elif litter_moisture > 30:
-        msgs.append(("warning",
-            f"⚠️ Elevated litter moisture ({litter_moisture}%). Increase ventilation and "
-            "check drinker lines for leaks. Wet spots allow Clostridium growth and "
-            "coccidial oocyst sporulation."))
-
-    if litter_moisture < 20:
-        msgs.append(("good",
-            f"✅ Dry litter ({litter_moisture}%). While this raises dust slightly, dry "
-            "litter dramatically reduces ammonia production and footpad lesions. "
-            "This is the preferred condition for respiratory and leg health."))
-
-    return msgs
-
-
-def feedback_stocking(stocking_density):
-    msgs = []
-
-    if stocking_density > 35:
-        msgs.append(("error",
-            f"🚨 Critically high stocking density ({stocking_density} birds/m²). "
-            "Birds cannot simultaneously access feeders and drinkers. Dominant birds "
-            "exclude weaker ones, causing uneven flock development, increased "
-            "aggression, and dramatically elevated mortality."))
-    elif stocking_density > 30:
-        msgs.append(("warning",
-            f"⚠️ High stocking density ({stocking_density} birds/m²). Research consistently "
-            "shows density above 30 birds/m² significantly increases leg disorders, "
-            "footpad lesions, and mortality. Many welfare certification programs "
-            "require ≤ 30 birds/m²."))
-    elif stocking_density <= 20:
-        msgs.append(("good",
-            f"✅ Low stocking density ({stocking_density} birds/m²) provides ample space "
-            "for feeding, drinking, and natural behaviors like dust-bathing. "
-            "This is well within welfare certification standards."))
-
-    return msgs
-
-
-def feedback_feed(week, feed_quality):
-    msgs = []
-
-    if feed_quality < 4 and week <= 2:
-        msgs.append(("error",
-            f"🚨 Poor starter feed quality (score: {feed_quality}/10) during the critical "
-            "brooding phase. Early nutrition deficiencies — especially in methionine, "
-            "lysine, and phosphorus — have permanent effects on skeletal development "
-            "and immune system priming. These birds will underperform for life."))
-    elif feed_quality < 4:
-        msgs.append(("warning",
-            f"⚠️ Low feed quality (score: {feed_quality}/10). Amino acid and energy "
-            "deficiencies reduce muscle deposition efficiency. FCR will worsen and "
-            "birds will be more susceptible to necrotic enteritis and coccidiosis."))
-
-    if feed_quality >= 8:
-        msgs.append(("good",
-            f"✅ High-quality feed (score: {feed_quality}/10). Balanced amino acid profiles "
-            "and energy density are supporting efficient nutrient utilization. "
-            "Expect improved FCR, growth rate, and breast meat yield."))
-
-    return msgs
-
-
-def feedback_lighting(lighting):
-    msgs = []
-
-    if lighting == 23:
-        msgs.append(("error",
-            "🚨 Near-continuous lighting (23 h/day). Broilers under constant light "
-            "develop chronic sleep deprivation, elevated corticosterone (stress hormone), "
-            "and impaired leg development. This is strongly associated with Sudden Death "
-            "Syndrome in fast-growing lines."))
-    elif lighting > 20:
-        msgs.append(("warning",
-            f"⚠️ Extended photoperiod ({lighting} h/day). While extra light increases "
-            "feeding time short-term, birds denied adequate dark rest periods develop "
-            "tibial dyschondroplasia (leg cartilage disorder) and show elevated "
-            "cardiac stress."))
-    elif lighting < 14:
-        msgs.append(("warning",
-            f"⚠️ Insufficient lighting ({lighting} h/day). Broilers need adequate light "
-            "to locate feed and water. Below 14 hours significantly reduces daily "
-            "feed intake and slows weekly weight gain."))
-    elif LIGHT_OPTIMAL[0] <= lighting <= LIGHT_OPTIMAL[1]:
-        msgs.append(("good",
-            f"✅ Optimal photoperiod ({lighting} h/day). Birds have ample feeding time "
-            "while retaining a dark rest period. This balance supports leg health, "
-            "reduces Sudden Death Syndrome, and maintains immune function."))
-
-    return msgs
-
-
-def feedback_ammonia(ammonia_risk):
-    msgs = []
-
-    if ammonia_risk == "High":
-        msgs.append(("error",
-            "🚨 High ammonia risk this week. Concentrations above 50 ppm irreversibly "
-            "damage the respiratory cilia that clear pathogens from airways. Birds "
-            "become highly susceptible to Newcastle disease, Infectious Bronchitis, "
-            "and Mycoplasma — all of which compound mortality and FCR losses."))
-
-    return msgs
-
-
-def get_all_feedback(week, temp, humidity, ventilation,
-                     litter_moisture, stocking_density,
-                     feed_quality, lighting, ammonia_risk):
-    """Aggregate all feedback messages into a single list of (severity, text) tuples."""
-    all_msgs = []
-    all_msgs += feedback_temperature(week, temp)
-    all_msgs += feedback_humidity(humidity)
-    all_msgs += feedback_ventilation(week, temp, ventilation)
-    all_msgs += feedback_litter(litter_moisture, ventilation)
-    all_msgs += feedback_stocking(stocking_density)
-    all_msgs += feedback_feed(week, feed_quality)
-    all_msgs += feedback_lighting(lighting)
-    all_msgs += feedback_ammonia(ammonia_risk)
-    return all_msgs
+    st.session_state.cumulative_birds_lost = clamp(
+        st.session_state.cumulative_birds_lost + outputs["mortality"], 0, 60)
 
 
 # ============================================================
-# SECTION 6: SESSION STATE INITIALIZATION
+# SECTION 8: STUDENT FEEDBACK GENERATOR
+# ============================================================
+
+def generate_weekly_feedback(week, inputs, outputs,
+                               stress_index, wet_litter_weeks, high_ammonia_weeks):
+    """
+    Return a dict with four student-facing feedback categories:
+      well_done   — list of strings: things managed well this week
+      tradeoffs   — list of strings: decisions that helped one metric but hurt another
+      warnings    — list of (severity, message) tuples for inline alerts
+      principle   — (title, text): one core biological principle illustrated this week
+      reflection  — string: one reflective question for the student
+    """
+    temp     = inputs["temp"]
+    humidity = inputs["humidity"]
+    vent     = inputs["ventilation"]
+    density  = inputs["stocking_density"]
+    cp       = inputs["crude_protein"]
+    me       = inputs["me_kcal"]
+    lh       = inputs["light_hours"]
+    lux      = inputs["light_lux"]
+
+    lm       = outputs["litter_moisture"]
+    nh3      = outputs["ammonia_ppm"]
+    hs       = outputs["heat_stress"]
+    gain_pct = outputs["gain_pct"]
+    fpd      = outputs["fpd_risk"]
+    welfare  = outputs["welfare"]
+
+    opt_temp = OPTIMAL_TEMP[week]
+    opt_cp   = OPTIMAL_CP[week]
+    opt_me   = OPTIMAL_ME[week]
+
+    well_done = []
+    tradeoffs = []
+    warnings  = []
+
+    # ── Temperature ──────────────────────────────────────────
+    temp_dev = abs(temp - opt_temp)
+    if temp_dev <= 2:
+        well_done.append(
+            f"Temperature perfectly managed ({temp}°F, target {opt_temp}°F). "
+            "Birds are in their thermoneutral zone — energy goes to growth, not regulation.")
+    elif week <= 2 and temp < 88:
+        warnings.append(("error",
+            f"🚨 Cold stress: {temp}°F in Week {week}. "
+            "Chicks under 14 days cannot thermoregulate. Huddling and piling increase "
+            "smothering mortality; cold-stunted birds show lasting growth retardation."))
+    elif week >= 4 and temp > opt_temp + 5:
+        warnings.append(("error",
+            f"🚨 Heat stress ({hs}): {temp}°F in Week {week}. "
+            "Older birds produce more metabolic heat and have less surface area relative to mass — "
+            "heat tolerance decreases as birds grow. Panting birds reduce feed intake and divert "
+            "energy from growth to thermoregulation."))
+    elif temp_dev > 5:
+        warnings.append(("warning",
+            f"⚠️ Temperature ({temp}°F) deviates {temp_dev}°F from the Week {week} "
+            f"target ({opt_temp}°F). Even moderate deviations reduce growth efficiency."))
+
+    # ── Ventilation–Temperature tradeoff ─────────────────────
+    if vent >= 7 and week <= 2 and temp < opt_temp - 2:
+        tradeoffs.append(
+            f"High ventilation ({vent}/10) improved air quality and litter dryness "
+            f"but is competing with heat in the brooding phase — house temperature "
+            f"is {opt_temp - temp}°F below target. "
+            "The ventilation–heat balance is the central management challenge of brooding.")
+
+    if vent <= 3 and week >= 4:
+        tradeoffs.append(
+            f"Low ventilation ({vent}/10) is preserving house heat, but by Week {week} "
+            "birds are producing significant metabolic heat and CO₂. "
+            "Underventilation causes ammonia and humidity to accumulate faster than in early weeks.")
+
+    # ── Ammonia ──────────────────────────────────────────────
+    if nh3 > 25:
+        warnings.append(("error",
+            f"🚨 Ammonia: {nh3:.0f} ppm. Above 25 ppm, NH₃ destroys the respiratory cilia "
+            "that clear pathogens from airways, predisposing birds to Newcastle disease, "
+            "Infectious Bronchitis, and Mycoplasma. Eye lesions appear above 50 ppm."))
+    elif nh3 > 10:
+        warnings.append(("warning",
+            f"⚠️ Ammonia: {nh3:.0f} ppm. Slightly elevated — increase ventilation, reduce "
+            "stocking density, or evaluate dietary CP to bring this below 10 ppm."))
+    else:
+        well_done.append(
+            f"Excellent air quality: ammonia at {nh3:.0f} ppm (safe target: < 10 ppm). "
+            "Clean air protects cilia, supports feed intake, and reduces respiratory disease risk.")
+
+    # ── Litter moisture ───────────────────────────────────────
+    if lm > 40:
+        warnings.append(("error",
+            f"🚨 Critically wet litter ({lm:.0f}%). Birds are standing in saturated substrate. "
+            "Footpad dermatitis (painful ulcers), hock burn, and systemic infections "
+            "will be widespread. This also maximises ammonia production."))
+    elif lm > 30:
+        warnings.append(("warning",
+            f"⚠️ Wet litter ({lm:.0f}%). Check ventilation, drinker lines, and "
+            "stocking density. Wet spots accelerate Clostridium growth and coccidial oocyst "
+            "sporulation. Consider adjusting dietary CP to reduce uric acid excretion."))
+    elif lm < 25:
+        well_done.append(
+            f"Litter moisture well-controlled ({lm:.0f}%, target < 25%). "
+            "Dry litter limits urease activity, reduces NH₃ production, and protects footpads.")
+
+    # ── Nutrition — crude protein ─────────────────────────────
+    cp_dev = cp - opt_cp
+    if abs(cp_dev) <= 1:
+        well_done.append(
+            f"Crude protein on target ({cp}% vs. {opt_cp}% for Week {week}). "
+            "Efficient N utilisation reduces uric acid excretion, keeping litter drier.")
+    elif cp_dev > 2:
+        tradeoffs.append(
+            f"Excess crude protein ({cp}% vs. {opt_cp}% recommended) increases uric acid "
+            "excretion. This wetted litter and raised ammonia — a classic protein–litter quality "
+            "tradeoff. Feeding more CP than birds can use for muscle synthesis "
+            "wastes money and degrades air quality.")
+        warnings.append(("warning",
+            f"⚠️ Crude protein too high ({cp}% vs. {opt_cp}% target). "
+            "Excess dietary N is deaminated and excreted as uric acid, wetting litter."))
+    elif cp_dev < -2:
+        warnings.append(("warning",
+            f"⚠️ Crude protein too low ({cp}% vs. {opt_cp}% target). "
+            "Limiting amino acids (especially methionine and lysine) constrain muscle protein "
+            "synthesis and suppress immune function."))
+
+    # ── Nutrition — metabolizable energy ─────────────────────
+    if me < opt_me - 100:
+        warnings.append(("warning",
+            f"⚠️ Metabolizable energy low ({me} vs. {opt_me} kcal/kg target). "
+            "Energy is the primary driver of growth rate. "
+            "Below-target ME slows weight gain even when protein is adequate, "
+            "because amino acids are catabolized for fuel instead of incorporated into muscle."))
+    elif me >= opt_me - 50:
+        well_done.append(
+            f"Metabolizable energy on target ({me} kcal/kg). "
+            "Energy supply matches the birds' growth-phase requirements.")
+
+    # ── Stocking density ──────────────────────────────────────
+    if density > 33:
+        warnings.append(("error",
+            f"🚨 Stocking density ({density} birds/m²) exceeds most welfare certification limits. "
+            "Dense flocks amplify every environmental problem: more manure per m², worse litter "
+            "quality, higher ammonia, limited feeder/drinker access, and higher disease transmission rate."))
+        tradeoffs.append(
+            f"High stocking density ({density} birds/m²) maximises potential house output "
+            "per cycle but creates compounding welfare, health, and litter quality costs — "
+            "the central economic–welfare tradeoff in commercial broiler production.")
+    elif density <= 22:
+        well_done.append(
+            f"Conservative stocking density ({density} birds/m²) supports good welfare, "
+            "litter quality, and individual bird access to resources.")
+
+    # ── Lighting ──────────────────────────────────────────────
+    if 16 <= lh <= 18:
+        well_done.append(
+            f"Optimal photoperiod ({lh} h/day, {lux} lux). "
+            "Birds have adequate feeding time and a rest period that supports leg health.")
+    elif lh > 20:
+        tradeoffs.append(
+            f"Extended photoperiod ({lh} h/day) increased feeding opportunity "
+            "but chronic light exposure elevates corticosterone (a stress hormone) "
+            "and is associated with tibial dyschondroplasia and Sudden Death Syndrome.")
+
+    if lux > 30:
+        warnings.append(("warning",
+            f"⚠️ Light intensity ({lux} lux) above recommended range (15–25 lux). "
+            "High-intensity light increases activity, aggression, and fearfulness in broilers."))
+    elif lux < 10:
+        warnings.append(("warning",
+            f"⚠️ Light intensity very low ({lux} lux). "
+            "Birds may struggle to locate feed and water, reducing daily intake."))
+
+    # ── Delayed consequences ──────────────────────────────────
+    if high_ammonia_weeks >= 2:
+        warnings.append(("warning",
+            f"⚠️ Cumulative respiratory risk: {high_ammonia_weeks} weeks of elevated ammonia "
+            "have compromised ciliary defence. Birds are now more susceptible to secondary "
+            "bacterial and viral infections — effects that persist even if air quality improves."))
+    if wet_litter_weeks >= 2:
+        warnings.append(("warning",
+            f"⚠️ Cumulative footpad risk: {wet_litter_weeks} weeks of wet litter "
+            "have sensitised footpad tissue. FPD risk remains elevated even after litter dries "
+            "because early epidermal damage lowered the threshold for new lesions."))
+
+    # ── Biological principle for this week ────────────────────
+    principles = {
+        1: ("Brooding: The Critical Window",
+            "The first 7 days are the highest-risk period of broiler production. "
+            "Day-old chicks lack mature thermoregulation capacity and have a naive immune system. "
+            "Getting temperature, ventilation, and nutrition right in Week 1 sets the growth "
+            "trajectory for the entire 42-day grow-out. Failures here cannot be fully recovered."),
+        2: ("Thermoregulation Development",
+            "Between days 7–14, chicks progressively develop the ability to self-regulate body "
+            "temperature. As feathering advances, metabolic heat production rises and the optimal "
+            "house temperature drops. This transition period determines when ventilation can be "
+            "safely increased — the ventilation–heat balance shifts every few days."),
+        3: ("Protein–Energy Interactions in Feed",
+            "Dietary crude protein and metabolizable energy must be matched to phase requirements. "
+            "Amino acids (from CP) are the building blocks of muscle; ME provides the energy to "
+            "assemble them. If ME is too low, amino acids are catabolised for fuel (wasting protein). "
+            "If CP exceeds what birds can use, excess nitrogen is excreted as uric acid — "
+            "directly wetting litter and fuelling ammonia production."),
+        4: ("Litter Ecology and Ammonia Chemistry",
+            "Broiler litter is a living microbial ecosystem. Urease-producing bacteria decompose "
+            "uric acid to ammonia, CO₂, and water. Litter moisture is the master regulator: "
+            "above 30%, urease activity increases non-linearly. Ventilation is the primary "
+            "management lever — it simultaneously dries litter AND dilutes ammonia from house air. "
+            "Stocking density and dietary CP both feed into the urease substrate pool."),
+        5: ("Heat Stress Physiology in Finishing Birds",
+            "As birds approach market weight, their surface-area-to-body-mass ratio decreases, "
+            "reducing their ability to dissipate metabolic heat. Heat stress activates the "
+            "hypothalamic–pituitary–adrenal (HPA) axis, suppressing IGF-1 (the primary growth "
+            "hormone) and redistributing blood flow away from the gastrointestinal tract. "
+            "This impairs nutrient absorption and raises FCR — meaning the same amount of feed "
+            "produces less body weight gain."),
+        6: ("Economics of the Finishing Phase",
+            "The final week involves the highest absolute feed consumption and weight gain. "
+            "FCR sensitivity to health and welfare challenges peaks here — even mild ammonia "
+            "or heat stress translates directly into measurable profit losses. "
+            "Every 0.1 point of FCR improvement across a 1,000-bird flock reduces feed cost "
+            "by $20–$30 in this week alone. This is why consistent management across all "
+            "6 weeks matters: the finish line rewards accumulated good decisions."),
+    }
+    principle_title, principle_text = principles[week]
+
+    # ── Reflection question ───────────────────────────────────
+    reflections = {
+        1: ("Why is the brooding phase (Weeks 1–2) considered the most critical period "
+            "in broiler production, even though birds are smallest then?"),
+        2: ("If you increased ventilation to reduce ammonia, what new risk did you introduce, "
+            "and what management action could mitigate it?"),
+        3: ("How does feeding excess dietary protein affect litter quality and air composition "
+            "in the house? What does this tell you about the CP–litter tradeoff?"),
+        4: ("What is the relationship between stocking density, litter moisture, and footpad "
+            "health? Why does footpad dermatitis risk persist even after litter improves?"),
+        5: ("Heat stress in Week 5 raises FCR more than the same temperature deviation in Week 1. "
+            "What biological differences between a 7-day chick and a 35-day broiler explain this?"),
+        6: ("Looking back over 6 weeks: which single management decision had the greatest "
+            "cumulative impact on your final welfare score and profit? Why?"),
+    }
+
+    return {
+        "well_done":       well_done,
+        "tradeoffs":       tradeoffs,
+        "warnings":        warnings,
+        "principle_title": principle_title,
+        "principle_text":  principle_text,
+        "reflection":      reflections[week],
+    }
+
+
+# ============================================================
+# SECTION 9: SESSION STATE INITIALIZATION
 # ============================================================
 
 def init_session_state():
-    """Set up session state keys if they don't exist yet."""
-    if "current_week" not in st.session_state:
-        st.session_state.current_week = 1
-    if "week_history" not in st.session_state:
-        st.session_state.week_history = []
-    if "game_over" not in st.session_state:
-        st.session_state.game_over = False
-    if "last_results" not in st.session_state:
-        st.session_state.last_results = None  # outputs dict from most recent submission
-    if "last_feedback" not in st.session_state:
-        st.session_state.last_feedback = []   # feedback list from most recent submission
+    """Initialise all session state keys on first load."""
+    defaults = {
+        "current_week":         1,
+        "week_history":         [],
+        "game_over":            False,
+        "last_results":         None,
+        "last_feedback":        None,
+        # Delayed-consequence trackers
+        "stress_index":         0.0,   # 0–0.5; accumulates each week
+        "wet_litter_weeks":     0,     # count of weeks with litter moisture > 30 %
+        "high_ammonia_weeks":   0,     # count of weeks with ammonia > 25 ppm
+        "cumulative_birds_lost": 0.0,  # running sum of weekly mortality %
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 
 
 # ============================================================
-# SECTION 7: UI COMPONENT FUNCTIONS
+# SECTION 10: UI — HEADER
 # ============================================================
 
 def render_header():
-    """Render the app title and current week progress bar."""
-    st.title("🐔 Broiler House Manager")
+    """App title, description, and week progress bar."""
+    st.title("🐔 Broiler House Manager  v2")
     st.markdown(
-        "Manage a broiler chicken flock from Day 1 to Market Weight (6 weeks). "
-        "Adjust your house conditions each week and learn how your decisions affect "
-        "bird health, welfare, growth, and profitability."
+        "Manage a broiler flock from placement to market weight over **6 weeks**. "
+        "Adjust temperature, ventilation, nutrition, lighting, and stocking density. "
+        "Litter moisture and ammonia are **calculated** from your decisions — not directly controlled."
     )
     st.divider()
 
     week = st.session_state.current_week
-    total = WEEKS
 
     if not st.session_state.game_over:
-        st.markdown(f"### Week {week} of {total}")
-        st.progress(
-            (week - 1) / total,
-            text=f"Week {week - 1} complete · Managing Week {week} now"
-                 if week > 1 else "Starting Week 1 — brooding phase begins"
+        phase = "Starter (brooding)" if week <= 2 else ("Grower" if week <= 4 else "Finisher")
+        opt_temp = OPTIMAL_TEMP[week]
+        st.markdown(
+            f"### Week {week} of {WEEKS} — {phase} phase  "
+            f"| Target temperature: **{opt_temp}°F**  "
+            f"| Target CP: **{OPTIMAL_CP[week]}%**  "
+            f"| Target ME: **{OPTIMAL_ME[week]} kcal/kg**"
         )
+        st.progress(
+            (week - 1) / WEEKS,
+            text=f"{'Week ' + str(week-1) + ' complete · ' if week > 1 else ''}Managing Week {week} now"
+        )
+
+        # Show cumulative stress context after Week 1
+        if st.session_state.stress_index > 0.05:
+            si = st.session_state.stress_index
+            color = "🟡" if si < 0.2 else "🔴"
+            st.caption(
+                f"{color} Cumulative flock stress index: **{si:.2f}** "
+                f"(wet-litter weeks: {st.session_state.wet_litter_weeks}, "
+                f"high-ammonia weeks: {st.session_state.high_ammonia_weeks})"
+            )
     else:
         st.markdown("### Production Complete — Final Summary")
         st.progress(1.0, text="All 6 weeks complete!")
 
 
+# ============================================================
+# SECTION 11: UI — INPUT SLIDERS
+# ============================================================
+
 def render_input_sliders(week):
     """
-    Render the 7 management input sliders for the current week.
-    Uses week-keyed state keys so Streamlit doesn't carry over previous week values.
-    Returns a dict of the current slider values.
+    Render the 8 management input sliders for the current week.
+    Litter moisture is NO LONGER a slider — it is calculated.
+    Returns a dict of the current values.
     """
     opt_temp = OPTIMAL_TEMP[week]
+    opt_cp   = OPTIMAL_CP[week]
+    opt_me   = OPTIMAL_ME[week]
 
     st.subheader(f"Week {week} Management Decisions")
     st.markdown(
-        "Adjust the controls below to reflect how you want to manage the house "
-        "this week. When you're ready, click **Submit Week**."
+        "Adjust the sliders below, then click **Submit Week** to see results. "
+        "Litter moisture and ammonia will be **calculated** from your inputs."
     )
 
     col1, col2 = st.columns(2)
@@ -552,329 +857,421 @@ def render_input_sliders(week):
     with col1:
         temp = st.slider(
             "🌡️ House Temperature (°F)",
-            min_value=65, max_value=100,
+            min_value=60, max_value=100,
             value=st.session_state.get(f"temp_w{week}", opt_temp),
             key=f"temp_w{week}",
-            help=f"Target for Week {week}: ~{opt_temp}°F. Birds need progressively cooler "
-                 "environments as they grow and develop feathers."
-        )
+            help=f"Week {week} target: ~{opt_temp}°F. Age-appropriate temperature "
+                 "decreases by ~3°F/week as birds feather out. A temperature right for "
+                 "Week 1 can cause heat stress in Week 5–6.")
+
         humidity = st.slider(
             "💧 Relative Humidity (%)",
             min_value=30, max_value=90,
-            value=st.session_state.get(f"humidity_w{week}", 55),
-            key=f"humidity_w{week}",
-            help="Optimal range: 50–65%. Too high increases litter moisture; "
-                 "too low dries out respiratory tissue."
-        )
+            value=st.session_state.get(f"hum_w{week}", 55),
+            key=f"hum_w{week}",
+            help="Target: 50–65 %. High humidity limits litter evaporation and "
+                 "amplifies heat stress. Low humidity dries respiratory mucosa.")
+
         ventilation = st.slider(
-            "🌬️ Ventilation Rate (1=minimal, 10=maximum)",
+            "🌬️ Ventilation Rate (1 = minimal, 10 = maximum)",
             min_value=1, max_value=10,
             value=st.session_state.get(f"vent_w{week}", 5),
             key=f"vent_w{week}",
-            help="Controls air exchange rate. Higher ventilation removes ammonia "
-                 "but also removes heat. Balance is critical."
-        )
-        litter_moisture = st.slider(
-            "🟫 Litter Moisture (%)",
-            min_value=10, max_value=50,
-            value=st.session_state.get(f"litter_w{week}", 25),
-            key=f"litter_w{week}",
-            help="Represents the % moisture content in the floor litter (wood shavings/rice hulls). "
-                 "Target: under 30%. Wet litter produces ammonia and causes leg lesions."
-        )
+            help="Ventilation removes ammonia, CO₂, and moisture — but also removes heat. "
+                 "The ideal rate increases each week as metabolic heat and ammonia production grow.")
+
+        stocking_density = st.slider(
+            "🐓 Stocking Density (birds / m²)",
+            min_value=10, max_value=40,
+            value=st.session_state.get(f"den_w{week}", 25),
+            key=f"den_w{week}",
+            help="Industry range: 25–33 birds/m². "
+                 "Drives welfare score, litter quality, ammonia, and economic output.")
 
     with col2:
-        stocking_density = st.slider(
-            "🐓 Stocking Density (birds/m²)",
-            min_value=10, max_value=40,
-            value=st.session_state.get(f"density_w{week}", 25),
-            key=f"density_w{week}",
-            help="Number of birds per square meter of floor space. "
-                 "Industry standard: 30–33 birds/m². Welfare certifications require ≤ 30."
-        )
-        feed_quality = st.slider(
-            "🌽 Feed Quality (1=poor, 10=premium)",
-            min_value=1, max_value=10,
-            value=st.session_state.get(f"feed_w{week}", 7),
-            key=f"feed_w{week}",
-            help="Reflects amino acid balance, energy density, and pellet quality. "
-                 "Higher quality feed directly improves FCR and growth rate."
-        )
-        lighting = st.slider(
-            "💡 Lighting Program (hours of light/day)",
+        crude_protein = st.slider(
+            f"🧬 Crude Protein (%)  —  Week {week} target: {opt_cp} %",
+            min_value=14, max_value=26,
+            value=st.session_state.get(f"cp_w{week}", opt_cp),
+            key=f"cp_w{week}",
+            help=f"Phase target: {opt_cp} %. "
+                 "Too high → excess uric acid → wet litter → higher ammonia. "
+                 "Too low → amino acid deficiency → poor growth + weak immunity.")
+
+        me_kcal = st.slider(
+            f"⚡ Metabolizable Energy (kcal / kg)  —  target: {opt_me}",
+            min_value=2700, max_value=3300, step=25,
+            value=st.session_state.get(f"me_w{week}", opt_me),
+            key=f"me_w{week}",
+            help=f"Phase target: {opt_me} kcal/kg. "
+                 "Energy drives growth rate. Below target, amino acids are burned as fuel "
+                 "rather than incorporated into muscle. Higher-energy diets cost more.")
+
+        light_hours = st.slider(
+            "💡 Light Hours (h / day)",
             min_value=8, max_value=23,
-            value=st.session_state.get(f"light_w{week}", 17),
-            key=f"light_w{week}",
-            help="Optimal: 16–18 hours. More light = more feeding time but less sleep; "
-                 "too little light = birds can't find feed."
-        )
+            value=st.session_state.get(f"lh_w{week}", 17),
+            key=f"lh_w{week}",
+            help="Target: 16–18 h/day. More hours = more feeding time; "
+                 "> 20 h causes sleep deprivation, elevated stress hormones, and leg problems.")
+
+        light_lux = st.slider(
+            "🔆 Light Intensity (lux)",
+            min_value=5, max_value=50,
+            value=st.session_state.get(f"lux_w{week}", 20),
+            key=f"lux_w{week}",
+            help="Target: 15–25 lux. High intensity (> 30 lux) increases activity, "
+                 "aggression, and fearfulness. Very low intensity (< 10 lux) prevents birds "
+                 "from locating feed and water.")
 
     return {
         "temp":             temp,
         "humidity":         humidity,
         "ventilation":      ventilation,
-        "litter_moisture":  litter_moisture,
         "stocking_density": stocking_density,
-        "feed_quality":     feed_quality,
-        "lighting":         lighting,
+        "crude_protein":    crude_protein,
+        "me_kcal":          me_kcal,
+        "light_hours":      light_hours,
+        "light_lux":        light_lux,
     }
 
 
-def render_results(outputs, feedback_msgs):
+# ============================================================
+# SECTION 12: UI — RESULTS DISPLAY
+# ============================================================
+
+def _risk_icon(label):
+    """Return a colour dot for risk/stress labels."""
+    return {"Low": "🟢", "Moderate": "🟡", "High": "🔴",
+            "None": "🟢", "Mild": "🟡", "Moderate": "🟡",
+            "Severe": "🔴"}.get(label, "⚪")
+
+
+def render_results(outputs, feedback, week):
     """
-    Display the weekly results:
-      - Metric cards for all 7 outputs
-      - Biological feedback grouped by severity
+    Display the weekly results: calculated environment, bird performance,
+    economics, student feedback, biological principle, and reflection question.
     """
     st.divider()
-    st.subheader("📊 Week Results")
+    st.subheader(f"📊 Week {week} Results")
 
-    # ── Metric Cards ──────────────────────────────────────────
+    # ── Row 1: Calculated environment ────────────────────────
+    st.markdown("**🏠 Calculated House Environment**")
     c1, c2, c3, c4 = st.columns(4)
 
+    lm = outputs["litter_moisture"]
+    lm_icon = "🟢" if lm < 25 else ("🟡" if lm < 35 else "🔴")
     with c1:
-        st.metric("🐦 Bird Comfort", f"{outputs['comfort']:.1f} / 100")
-    with c2:
-        st.metric("📈 Growth Score", f"{outputs['growth']:.1f} / 100")
-    with c3:
-        st.metric("🔄 Feed Conv. Ratio", f"{outputs['fcr']:.2f}",
-                  help="Lower is better. 1.4 = excellent, 2.5 = very poor.")
-    with c4:
-        mort_delta = outputs["mortality"] - 0.5  # compare to 0.5% baseline
-        st.metric("💀 Mortality Risk",
-                  f"{outputs['mortality']:.2f} %",
-                  delta=f"{mort_delta:+.2f}% vs baseline",
-                  delta_color="inverse")
+        st.metric("Litter Moisture", f"{lm_icon} {lm:.0f} %",
+                  help="Calculated from your ventilation, humidity, density, CP, and temperature.")
 
-    c5, c6, c7 = st.columns(3)
+    nh3 = outputs["ammonia_ppm"]
+    nh3_icon = "🟢" if nh3 < 10 else ("🟡" if nh3 < 25 else "🔴")
+    with c2:
+        st.metric("Ammonia", f"{nh3_icon} {nh3:.0f} ppm",
+                  help="Safe: < 10 ppm. Dangerous: > 25 ppm.")
+
+    hs = outputs["heat_stress"]
+    with c3:
+        st.metric("Heat Stress", f"{_risk_icon(hs)} {hs}")
+
+    fpd = outputs["fpd_risk"]
+    with c4:
+        st.metric("Footpad Dermatitis Risk", f"{_risk_icon(fpd)} {fpd}",
+                  help="Driven by litter moisture history. Develops progressively.")
+
+    # ── Row 2: Bird performance ───────────────────────────────
+    st.markdown("**🐔 Bird Performance**")
+    c5, c6, c7, c8 = st.columns(4)
 
     with c5:
-        # Color-code Ammonia Risk
-        ammonia = outputs["ammonia"]
-        ammonia_color = {"Low": "green", "Medium": "orange", "High": "red"}[ammonia]
-        st.markdown(
-            f"**Ammonia Risk**<br>"
-            f"<span style='color:{ammonia_color}; font-size:1.4em; font-weight:bold'>"
-            f"{ammonia}</span>",
-            unsafe_allow_html=True
-        )
+        target = TARGET_GAIN[week]
+        st.metric("Weekly Weight Gain", f"{outputs['gain_kg']:.3f} kg / bird",
+                  delta=f"{outputs['gain_pct']:.0f} % of target ({target:.2f} kg)",
+                  delta_color="normal")
     with c6:
-        st.metric("🏅 Welfare Score", f"{outputs['welfare']:.1f} / 100")
+        st.metric("FCR", f"{outputs['fcr']:.2f}",
+                  help="Feed Conversion Ratio: kg feed per kg gain. Lower = better.")
     with c7:
-        st.metric("💰 Est. Profit", f"${outputs['profit']:.0f} / 1,000 birds")
+        mort_delta = outputs["mortality"] - 0.4
+        st.metric("Mortality Risk", f"{outputs['mortality']:.2f} %",
+                  delta=f"{mort_delta:+.2f} % vs. baseline",
+                  delta_color="inverse")
+    with c8:
+        st.metric("Welfare Score", f"{outputs['welfare']:.0f} / 100")
 
-    # ── Biological Feedback ──────────────────────────────────
+    # ── Row 3: Nutrition scores ───────────────────────────────
+    st.markdown("**🌽 Nutrition Balance**")
+    c9, c10 = st.columns([1, 3])
+    with c9:
+        pe = outputs["pe_balance"]
+        pe_icon = "🟢" if pe >= 80 else ("🟡" if pe >= 60 else "🔴")
+        st.metric("Protein–Energy Balance", f"{pe_icon} {pe:.0f} / 100",
+                  help="100 = CP and ME perfectly matched to phase requirements.")
+
+    # ── Row 4: Economics ──────────────────────────────────────
+    st.markdown("**💰 Weekly Economics (per 1,000 initial birds)**")
+    ca, cb, cc, cd = st.columns(4)
+    with ca:
+        st.metric("Revenue", f"${outputs['revenue']:.0f}")
+    with cb:
+        st.metric("Feed Cost", f"${outputs['feed_cost']:.0f}")
+    with cc:
+        st.metric("Energy Cost", f"${outputs['energy_cost']:.0f}")
+    with cd:
+        profit = outputs["profit"]
+        st.metric("Net Profit", f"${profit:.0f}",
+                  delta=f"{'profit' if profit >= 0 else 'loss'}",
+                  delta_color="normal" if profit >= 0 else "inverse")
+
+    # ── Feedback sections ─────────────────────────────────────
     st.divider()
-    st.subheader("🔬 Biological Feedback")
+    st.subheader("🔬 Learning Feedback")
 
-    errors   = [m for sev, m in feedback_msgs if sev == "error"]
-    warnings = [m for sev, m in feedback_msgs if sev == "warning"]
-    goods    = [m for sev, m in feedback_msgs if sev == "good"]
-
-    if not feedback_msgs:
-        st.info("No specific feedback this week — conditions were in normal ranges.")
-
+    # Errors and warnings appear inline (most important — shown first)
+    errors   = [m for sev, m in feedback["warnings"] if sev == "error"]
+    cautions = [m for sev, m in feedback["warnings"] if sev == "warning"]
     for msg in errors:
         st.error(msg)
-    for msg in warnings:
+    for msg in cautions:
         st.warning(msg)
-    for msg in goods:
-        st.success(msg)
 
+    col_a, col_b = st.columns(2)
+
+    with col_a:
+        if feedback["well_done"]:
+            with st.expander("✅ What you did well this week", expanded=True):
+                for item in feedback["well_done"]:
+                    st.success(f"✅ {item}")
+        else:
+            st.info("No standout positive conditions this week — review the warnings above.")
+
+    with col_b:
+        if feedback["tradeoffs"]:
+            with st.expander("⚖️ Tradeoffs your decisions created", expanded=True):
+                for t in feedback["tradeoffs"]:
+                    st.info(f"⚖️ {t}")
+
+    # Biological principle — always shown
+    st.divider()
+    with st.expander(
+            f"📚 Biological Principle (Week {week}): {feedback['principle_title']}",
+            expanded=True):
+        st.markdown(feedback["principle_text"])
+
+    # Reflection question
+    st.info(f"🤔 **Reflection question:** {feedback['reflection']}")
+
+
+# ============================================================
+# SECTION 13: UI — CHARTS
+# ============================================================
 
 def render_charts(week_history):
     """
-    Render 4 line charts (FCR, Welfare, Mortality, Profit) over the weeks completed.
-    Only shown after at least 2 weeks have been submitted.
+    Render 4 Altair line charts once at least 2 weeks are complete.
+    Charts: Growth %, FCR, Ammonia (ppm), Welfare Score.
     """
     if len(week_history) < 2:
         return
 
     st.divider()
-    st.subheader("📉 Performance Over Time")
+    st.subheader("📈 Performance Trends")
 
     df = pd.DataFrame([
         {
-            "Week":     entry["week"],
-            "FCR":      entry["outputs"]["fcr"],
-            "Welfare":  entry["outputs"]["welfare"],
-            "Mortality (%)": entry["outputs"]["mortality"],
-            "Profit ($)": entry["outputs"]["profit"],
+            "Week":           e["week"],
+            "Growth (% target)": e["outputs"]["gain_pct"],
+            "FCR":            e["outputs"]["fcr"],
+            "Ammonia (ppm)":  e["outputs"]["ammonia_ppm"],
+            "Welfare Score":  e["outputs"]["welfare"],
+            "Mortality (%)":  e["outputs"]["mortality"],
+            "Profit ($)":     e["outputs"]["profit"],
         }
-        for entry in week_history
+        for e in week_history
     ])
 
-    def make_chart(y_col, y_label, color):
+    def line_chart(y_col, y_label, color, y_min=None, y_max=None):
+        y_scale = alt.Scale(domain=[y_min, y_max]) if y_min is not None else alt.Undefined
         return (
             alt.Chart(df)
             .mark_line(point=True, strokeWidth=2, color=color)
             .encode(
                 x=alt.X("Week:O", title="Week", axis=alt.Axis(labelAngle=0)),
-                y=alt.Y(f"{y_col}:Q", title=y_label),
+                y=alt.Y(f"{y_col}:Q", title=y_label, scale=y_scale),
                 tooltip=["Week:O", alt.Tooltip(f"{y_col}:Q", title=y_label)],
             )
             .properties(title=y_label, height=200)
         )
 
-    col_a, col_b = st.columns(2)
-    col_c, col_d = st.columns(2)
+    ca, cb = st.columns(2)
+    cc, cd = st.columns(2)
 
-    with col_a:
-        st.altair_chart(
-            make_chart("FCR", "Feed Conversion Ratio", "#e76f51"),
-            use_container_width=True
-        )
-    with col_b:
-        st.altair_chart(
-            make_chart("Welfare", "Welfare Score", "#2a9d8f"),
-            use_container_width=True
-        )
-    with col_c:
-        st.altair_chart(
-            make_chart("Mortality (%)", "Mortality Risk (%)", "#e63946"),
-            use_container_width=True
-        )
-    with col_d:
-        st.altair_chart(
-            make_chart("Profit ($)", "Profit ($/1,000 birds)", "#457b9d"),
-            use_container_width=True
-        )
+    with ca:
+        st.altair_chart(line_chart("Growth (% target)", "Growth (% of Target)",
+                                   "#2a9d8f", 0, 110), use_container_width=True)
+    with cb:
+        st.altair_chart(line_chart("FCR", "Feed Conversion Ratio",
+                                   "#e76f51", 1.3, 2.8), use_container_width=True)
+    with cc:
+        st.altair_chart(line_chart("Ammonia (ppm)", "Ammonia (ppm)",
+                                   "#e9c46a", 0, 60), use_container_width=True)
+    with cd:
+        st.altair_chart(line_chart("Welfare Score", "Welfare Score (0–100)",
+                                   "#457b9d", 0, 100), use_container_width=True)
 
+
+# ============================================================
+# SECTION 14: FINAL SUMMARY AND GRADE
+# ============================================================
 
 def compute_grade(week_history):
     """
-    Compute an overall letter grade (A–F) from 6-week averages.
-    Weights: welfare 30%, mortality 30% (inverted), profit 40% (normalized).
+    Letter grade (A–F) from four equally-weighted pillars:
+      welfare, mortality (inverted), growth %, profit.
+    Calibrated so good commercial management earns a B and optimal earns an A.
     """
-    welfare_avg  = sum(e["outputs"]["welfare"] for e in week_history) / len(week_history)
-    mort_avg     = sum(e["outputs"]["mortality"] for e in week_history) / len(week_history)
-    profit_avg   = sum(e["outputs"]["profit"] for e in week_history) / len(week_history)
+    welfare_avg  = sum(e["outputs"]["welfare"]   for e in week_history) / len(week_history)
+    mort_avg     = sum(e["outputs"]["mortality"]  for e in week_history) / len(week_history)
+    gain_pct_avg = sum(e["outputs"]["gain_pct"]   for e in week_history) / len(week_history)
+    profit_total = sum(e["outputs"]["profit"]     for e in week_history)
 
-    # Normalize mortality: 0 % mort = 100 pts, 10 % mort = 0 pts
-    mort_score = clamp((1 - mort_avg / 10) * 100, 0, 100)
+    mort_score   = clamp((1 - mort_avg / 10) * 100, 0, 100)
+    profit_score = clamp(profit_total / 800 * 100, 0, 100)   # $800 total = benchmark excellent
 
-    # Normalize profit: $200/1000 birds/week = 100 pts (a well-managed flock target).
-    # This makes $200 the reference for "perfect" rather than the theoretical max of ~$400.
-    profit_score = clamp(profit_avg / 200 * 100, 0, 100)
+    combined = (welfare_avg * 0.25 + mort_score * 0.25
+                + gain_pct_avg * 0.25 + profit_score * 0.25)
 
-    combined = welfare_avg * 0.30 + mort_score * 0.30 + profit_score * 0.40
+    if combined >= 88:   grade = "A"
+    elif combined >= 76: grade = "B"
+    elif combined >= 64: grade = "C"
+    elif combined >= 52: grade = "D"
+    else:                grade = "F"
 
-    if combined >= 90:
-        return "A", combined, welfare_avg, mort_avg, profit_avg
-    elif combined >= 80:
-        return "B", combined, welfare_avg, mort_avg, profit_avg
-    elif combined >= 70:
-        return "C", combined, welfare_avg, mort_avg, profit_avg
-    elif combined >= 60:
-        return "D", combined, welfare_avg, mort_avg, profit_avg
-    else:
-        return "F", combined, welfare_avg, mort_avg, profit_avg
+    return grade, combined, welfare_avg, mort_avg, gain_pct_avg, profit_total
 
 
 def render_final_summary(week_history):
-    """
-    Display the end-of-game summary: averages, grade, charts, and Restart button.
-    """
-    st.subheader("🏁 Final Production Summary")
+    """End-of-game screen: grade, summary table, charts, restart."""
+    grade, score, welfare_avg, mort_avg, gain_avg, profit_total = compute_grade(week_history)
 
-    grade, score, welfare_avg, mort_avg, profit_avg = compute_grade(week_history)
+    grade_color = {"A": "#2dc653", "B": "#80cc28", "C": "#f5c518",
+                   "D": "#f28c28", "F": "#e63946"}[grade]
+    grade_msg   = {
+        "A": "Outstanding flock management. Excellent integration of nutrition, environment, welfare, and economics.",
+        "B": "Good job. Minor improvements in 1–2 areas would push results to the top tier.",
+        "C": "Average performance. Several management decisions had compounding negative effects.",
+        "D": "Below average. Significant welfare, health, or nutrition issues limited outcomes.",
+        "F": "Poor outcome. The flock experienced serious and preventable stress across multiple dimensions.",
+    }[grade]
 
-    grade_colors = {"A": "#2dc653", "B": "#80cc28", "C": "#f5c518",
-                    "D": "#f28c28", "F": "#e63946"}
-    grade_messages = {
-        "A": "Outstanding flock management! Your birds thrived in excellent conditions.",
-        "B": "Good job overall. Minor improvements in a few areas would push you to the top.",
-        "C": "Average performance. Several management decisions negatively impacted the flock.",
-        "D": "Below average. Significant welfare and/or production issues need addressing.",
-        "F": "Poor outcome. The flock experienced serious stress, disease risk, and losses.",
-    }
+    st.subheader("🏁 6-Week Production Summary")
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
         st.markdown(
             f"<div style='text-align:center'>"
-            f"<p style='font-size:1em; color:gray; margin-bottom:0'>Overall Grade</p>"
-            f"<p style='font-size:4em; font-weight:bold; color:{grade_colors[grade]}; margin:0'>{grade}</p>"
-            f"<p style='color:gray'>Score: {score:.1f}/100</p>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
+            f"<p style='font-size:0.9em; color:gray; margin-bottom:0'>Overall Grade</p>"
+            f"<p style='font-size:4em; font-weight:bold; color:{grade_color}; margin:0'>{grade}</p>"
+            f"<p style='color:gray; font-size:0.85em'>Score: {score:.1f} / 100</p>"
+            f"</div>", unsafe_allow_html=True)
     with col2:
         st.metric("Avg. Welfare Score", f"{welfare_avg:.1f} / 100")
     with col3:
-        st.metric("Avg. Mortality Risk", f"{mort_avg:.2f} % / week")
+        st.metric("Avg. Mortality / Week", f"{mort_avg:.2f} %")
     with col4:
-        total_profit = sum(e["outputs"]["profit"] for e in week_history)
-        st.metric("Total Est. Profit", f"${total_profit:.0f} / 1,000 birds")
+        st.metric("6-Week Total Profit", f"${profit_total:.0f} / 1,000 birds")
 
-    st.info(grade_messages[grade])
+    st.info(grade_msg)
+
+    # Week-by-week summary table
+    st.subheader("Week-by-Week Summary")
+    rows = []
+    for e in week_history:
+        o = e["outputs"]
+        rows.append({
+            "Week":        e["week"],
+            "Temp (°F)":   e["inputs"]["temp"],
+            "CP (%)":      e["inputs"]["crude_protein"],
+            "Litter Moist.": f"{o['litter_moisture']:.0f} %",
+            "NH₃ (ppm)":   f"{o['ammonia_ppm']:.0f}",
+            "Growth %":    f"{o['gain_pct']:.0f} %",
+            "FCR":         f"{o['fcr']:.2f}",
+            "Welfare":     f"{o['welfare']:.0f}",
+            "Mortality":   f"{o['mortality']:.2f} %",
+            "Profit ($)":  f"${o['profit']:.0f}",
+        })
+    st.dataframe(pd.DataFrame(rows).set_index("Week"), use_container_width=True)
 
     render_charts(week_history)
 
     st.divider()
     if st.button("🔄 Restart Game", type="primary"):
-        # Clear all session state keys to reset completely
         for key in list(st.session_state.keys()):
             del st.session_state[key]
         st.rerun()
 
 
 # ============================================================
-# SECTION 8: MAIN APP FUNCTION
+# SECTION 15: MAIN APP ENTRY POINT
 # ============================================================
 
 def main():
     init_session_state()
     render_header()
 
-    # ── Game Over State ────────────────────────────────────
+    # ── Game over: show final summary and stop ────────────────
     if st.session_state.game_over:
         render_final_summary(st.session_state.week_history)
         return
 
     week = st.session_state.current_week
 
-    # ── Input Sliders ──────────────────────────────────────
+    # ── Weekly input sliders ──────────────────────────────────
     inputs = render_input_sliders(week)
 
-    st.markdown("")  # spacing
+    st.markdown("")
 
-    # ── Submit Button ──────────────────────────────────────
+    # ── Submit button ─────────────────────────────────────────
     if st.button(f"✅ Submit Week {week}", type="primary", use_container_width=True):
         outputs = calculate_all_outputs(
             week=week,
             temp=inputs["temp"],
             humidity=inputs["humidity"],
             ventilation=inputs["ventilation"],
-            litter_moisture=inputs["litter_moisture"],
             stocking_density=inputs["stocking_density"],
-            feed_quality=inputs["feed_quality"],
-            lighting=inputs["lighting"],
+            crude_protein=inputs["crude_protein"],
+            me_kcal=inputs["me_kcal"],
+            light_hours=inputs["light_hours"],
+            light_lux=inputs["light_lux"],
+            stress_index=st.session_state.stress_index,
+            wet_litter_weeks=st.session_state.wet_litter_weeks,
+            high_ammonia_weeks=st.session_state.high_ammonia_weeks,
+            cumulative_birds_lost=st.session_state.cumulative_birds_lost,
         )
-        feedback = get_all_feedback(
+        feedback = generate_weekly_feedback(
             week=week,
-            temp=inputs["temp"],
-            humidity=inputs["humidity"],
-            ventilation=inputs["ventilation"],
-            litter_moisture=inputs["litter_moisture"],
-            stocking_density=inputs["stocking_density"],
-            feed_quality=inputs["feed_quality"],
-            lighting=inputs["lighting"],
-            ammonia_risk=outputs["ammonia"],
+            inputs=inputs,
+            outputs=outputs,
+            stress_index=st.session_state.stress_index,
+            wet_litter_weeks=st.session_state.wet_litter_weeks,
+            high_ammonia_weeks=st.session_state.high_ammonia_weeks,
         )
 
-        # Persist results so they survive slider-triggered reruns
+        # Persist results so they survive Streamlit reruns triggered by slider movement
         st.session_state.last_results  = outputs
         st.session_state.last_feedback = feedback
+        st.session_state.last_week_num = week
 
-        # Record this week in history
+        # Update delayed-consequence trackers BEFORE advancing the week counter
+        update_cumulative_state(week, outputs, inputs)
+
         st.session_state.week_history.append({
             "week":    week,
             "inputs":  dict(inputs),
             "outputs": dict(outputs),
         })
 
-        # Advance to next week (or end game)
         if week >= WEEKS:
             st.session_state.game_over = True
         else:
@@ -882,13 +1279,18 @@ def main():
 
         st.rerun()
 
-    # ── Show Last Results (persists across reruns) ─────────
-    if st.session_state.last_results and len(st.session_state.week_history) > 0:
-        last_week = st.session_state.week_history[-1]["week"]
-        st.markdown(f"#### Results from Week {last_week}")
-        render_results(st.session_state.last_results, st.session_state.last_feedback)
+    # ── Persist last week's results across reruns ─────────────
+    if st.session_state.last_results and st.session_state.week_history:
+        last_week_num = st.session_state.get("last_week_num",
+                        st.session_state.week_history[-1]["week"])
+        st.markdown(f"#### Results from Week {last_week_num}")
+        render_results(
+            st.session_state.last_results,
+            st.session_state.last_feedback,
+            last_week_num,
+        )
 
-    # ── Time-Series Charts (appear after Week 2) ───────────
+    # ── Charts (appear after ≥ 2 weeks completed) ─────────────
     render_charts(st.session_state.week_history)
 
 
