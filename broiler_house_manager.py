@@ -115,35 +115,77 @@ def calculate_litter_moisture(week, temp, humidity, ventilation,
 
 
 def calculate_ammonia(litter_moisture, temp, stocking_density,
-                      crude_protein, ventilation):
+                      crude_protein, ventilation, ammonia_carryover=0.0):
     """
     Estimate ammonia concentration (ppm) in house air.
 
-    Safe: < 10 ppm  |  Caution: 10–25 ppm  |  Dangerous: > 25 ppm  |  Critical: > 50 ppm
+    Ranges:  0–10 ppm = excellent  |  10–20 = acceptable  |
+             20–30 = concerning     |  30–50 = poor        |  > 50 = severe
 
-    Biological drivers:
-      - Urease bacteria in litter break down uric acid to NH3.
-      - Reaction rate doubles roughly every 10 °C (Arrhenius effect).
-      - More birds → more uric acid substrate per m².
-      - Higher CP → more uric acid in manure.
-      - Ventilation physically removes NH3 from house air.
+    Design principles (emergent, not additive):
+      1. Litter moisture is the PRIMARY driver with a non-linear threshold:
+         dry litter produces very little NH3; above ~30 % it accelerates sharply.
+      2. Temperature amplifies urease reaction rate (Arrhenius effect) AND
+         interacts with moisture — warm + wet is multiplicatively worse.
+      3. Ventilation is a REMOVAL fraction, not a simple subtraction.
+         High ventilation clears NH3 strongly even with moderately wet litter;
+         low ventilation traps production inside the house.
+      4. Stocking density and crude protein raise the substrate pool
+         (more uric acid per m²) via a combined substrate multiplier.
+      5. Carryover: NH3 already absorbed into litter contributes a persistent
+         baseline so problems worsen progressively across weeks.
     """
-    # Moisture is the master amplifier of urease activity
-    moisture_effect = max(0, litter_moisture - 15) * 0.7
+    # ── Step 1: Moisture-driven production (non-linear threshold) ──────────
+    # Below 20 %: urease bacteria are moisture-limited — very little activity.
+    # 20–30 %: rising; each percent matters more.
+    # 30–40 %: steep acceleration as free water enables rapid urease activity.
+    # Above 40 %: near-saturated litter; production plateaus at high level.
+    if litter_moisture < 20:
+        moisture_production = max(0, litter_moisture - 10) * 0.2     # 0 → 2
+    elif litter_moisture < 30:
+        moisture_production = 2.0 + (litter_moisture - 20) * 1.2     # 2 → 14
+    elif litter_moisture < 40:
+        moisture_production = 14.0 + (litter_moisture - 30) * 2.5    # 14 → 39
+    else:
+        moisture_production = 39.0 + (litter_moisture - 40) * 4.0    # 39 → 79+
 
-    # Temperature speeds urease reaction (Arrhenius approximation)
-    temp_effect = max(0, temp - 65) * 0.12
+    # ── Step 2: Temperature amplification ──────────────────────────────────
+    # Each 10 °F above 70 °F accelerates urease ~25 % (simplified Arrhenius).
+    temp_multiplier = 1.0 + max(0, temp - 70) * 0.025   # 1.0 at 70 °F → 1.5 at 90 °F
 
-    # More birds = more substrate
-    density_effect = (stocking_density / 20) * 3.0
+    # ── Step 3: Temperature × moisture interaction ──────────────────────────
+    # The combination of warm AND wet litter creates disproportionately high NH3.
+    # This only becomes significant when BOTH are elevated simultaneously.
+    if temp > 80 and litter_moisture > 30:
+        interaction_bonus = (temp - 80) * (litter_moisture - 30) * 0.04
+    else:
+        interaction_bonus = 0.0
 
-    # Higher CP = more uric acid excreted
-    cp_effect = max(0, crude_protein - 18) * 0.6
+    # ── Step 4: Substrate multiplier (density + CP) ────────────────────────
+    # These scale the amount of uric acid available for conversion.
+    # Made additive (not multiplicative) to avoid runaway amplification.
+    density_bonus = clamp((stocking_density - 20) / 20, 0, 1.0) * 0.25
+    cp_bonus      = clamp((crude_protein - 18) / 8,     0, 1.0) * 0.20
+    substrate_multiplier = 1.0 + density_bonus + cp_bonus   # 1.0 → 1.45
 
-    # Ventilation dilutes and exhausts ammonia from the house
-    vent_reduction = ventilation * 2.5
+    # ── Step 5: Raw production before ventilation ──────────────────────────
+    raw = (moisture_production * temp_multiplier + interaction_bonus) * substrate_multiplier
 
-    ppm = moisture_effect + temp_effect + density_effect + cp_effect - vent_reduction
+    # ── Step 6: Ventilation as a REMOVAL FRACTION ──────────────────────────
+    # Ventilation physically exhausts air from the house; it removes a
+    # proportion of ammonia rather than subtracting a fixed amount.
+    # At vent = 1 (nearly closed): only ~8 % removed — NH3 accumulates.
+    # At vent = 5 (moderate):       ~50 % removed.
+    # At vent = 10 (maximum):        ~85 % removed.
+    vent_removal_fraction = 0.08 + (ventilation - 1) / 9 * 0.77
+    after_ventilation = raw * (1.0 - vent_removal_fraction)
+
+    # ── Step 7: Carryover from previous weeks ──────────────────────────────
+    # NH3 absorbed into litter pores and deep layers re-volatilises next week.
+    # 25 % of last week's house concentration persists as a baseline.
+    carryover_contribution = ammonia_carryover * 0.25
+
+    ppm = after_ventilation + carryover_contribution
     return round(clamp(ppm, 0, 80), 1)
 
 
@@ -215,8 +257,17 @@ def calculate_growth(week, temp, stocking_density, crude_protein, me_kcal,
     else:
         light_factor = 1.0
 
-    # Ammonia above 10 ppm impairs gut function and immune activation diverts energy
-    ammonia_factor = max(0.6, 1.0 - max(0, ammonia_ppm - 10) * 0.006)
+    # Ammonia reduces feed intake, damages gut mucosa, and forces energy toward
+    # immune activation — all three cut directly into body weight gain.
+    # Threshold effect: below 10 ppm negligible; above 25 ppm steep decline.
+    if ammonia_ppm < 10:
+        ammonia_factor = 1.0
+    elif ammonia_ppm < 25:
+        ammonia_factor = 1.0 - (ammonia_ppm - 10) / 15 * 0.15   # 1.0 → 0.85
+    elif ammonia_ppm < 50:
+        ammonia_factor = 0.85 - (ammonia_ppm - 25) / 25 * 0.25  # 0.85 → 0.60
+    else:
+        ammonia_factor = max(0.45, 0.60 - (ammonia_ppm - 50) / 30 * 0.15)  # 0.60 → 0.45
 
     # Crowding limits access to feeders and drinkers
     density_factor = max(0.75, 1.0 - max(0, stocking_density - 25) * 0.012)
@@ -248,8 +299,16 @@ def calculate_fcr(week, gain_pct, ammonia_ppm, crude_protein,
     # Growth inefficiency directly worsens FCR
     growth_pen = max(0, (100 - gain_pct) / 100 * 0.35)
 
-    # Immune activation from ammonia is energetically expensive
-    ammonia_pen = max(0, ammonia_ppm - 10) * 0.004
+    # Chronic ammonia exposure forces birds to direct nutrients toward immune
+    # repair and mucus replacement rather than muscle deposition, raising FCR.
+    if ammonia_ppm < 10:
+        ammonia_pen = 0.0
+    elif ammonia_ppm < 25:
+        ammonia_pen = (ammonia_ppm - 10) / 15 * 0.10   # 0 → 0.10
+    elif ammonia_ppm < 50:
+        ammonia_pen = 0.10 + (ammonia_ppm - 25) / 25 * 0.20  # 0.10 → 0.30
+    else:
+        ammonia_pen = min(0.50, 0.30 + (ammonia_ppm - 50) / 30 * 0.20)  # 0.30 → 0.50
 
     # Heat stress: panting and thermoregulation burn calories
     heat_pen = heat_stress_score * 0.003
@@ -314,9 +373,18 @@ def calculate_mortality(week, temp, stocking_density, ammonia_ppm,
     else:
         temp_mort = (temp_dev / 10) ** 2 * 2.0
 
-    density_mort   = max(0, ((stocking_density - 25) / 15) ** 2 * 1.5)
-    ammonia_mort   = max(0, ammonia_ppm - 10) * 0.025
-    litter_mort    = max(0, (litter_moisture - 30) * 0.06)
+    density_mort = max(0, ((stocking_density - 25) / 15) ** 2 * 1.5)
+    # Ammonia mortality is threshold-driven: respiratory cilia fail above ~25 ppm,
+    # allowing secondary bacterial/viral infections to take hold.
+    if ammonia_ppm < 10:
+        ammonia_mort = 0.0
+    elif ammonia_ppm < 25:
+        ammonia_mort = (ammonia_ppm - 10) / 15 * 0.30   # 0 → 0.30 %
+    elif ammonia_ppm < 50:
+        ammonia_mort = 0.30 + (ammonia_ppm - 25) / 25 * 1.20  # 0.30 → 1.50 %
+    else:
+        ammonia_mort = min(4.0, 1.50 + (ammonia_ppm - 50) / 30 * 2.50)  # 1.50 → 4.0 %
+    litter_mort  = max(0, (litter_moisture - 30) * 0.06)
     heat_mort      = heat_stress_score * 0.012
 
     # Delayed: each prior high-ammonia week compromises respiratory cilia
@@ -347,8 +415,17 @@ def calculate_welfare_score(week, temp, stocking_density, ammonia_ppm,
     # Space allowance is the dominant welfare determinant in broiler systems
     score -= clamp(((stocking_density - 20) / 20) * 45, 0, 45)
 
-    # Ammonia causes pain (corneal damage), reduces feed intake and immunity
-    score -= clamp(max(0, ammonia_ppm - 5) * 0.6, 0, 30)
+    # Ammonia causes corneal damage (pain), nasal irritation, and chronic
+    # respiratory inflammation — all directly measurable welfare impairments.
+    if ammonia_ppm < 5:
+        ammonia_welfare_pen = 0.0
+    elif ammonia_ppm < 20:
+        ammonia_welfare_pen = (ammonia_ppm - 5) / 15 * 15    # 0 → 15
+    elif ammonia_ppm < 50:
+        ammonia_welfare_pen = 15 + (ammonia_ppm - 20) / 30 * 25  # 15 → 40
+    else:
+        ammonia_welfare_pen = min(50, 40 + (ammonia_ppm - 50) / 30 * 10)  # 40 → 50
+    score -= ammonia_welfare_pen
 
     # Footpad lesions are a direct welfare indicator used in certification schemes
     score -= clamp(fpd_score * 0.5, 0, 20)
@@ -409,7 +486,7 @@ def calculate_economics(week, gain_kg, fcr, mortality_pct, stocking_density,
 def calculate_all_outputs(week, temp, humidity, ventilation, stocking_density,
                            crude_protein, me_kcal, light_hours, light_lux,
                            stress_index, wet_litter_weeks, high_ammonia_weeks,
-                           cumulative_birds_lost):
+                           cumulative_birds_lost, ammonia_carryover=0.0):
     """
     Call every calculation function in the correct dependency order and
     return a single dict of all outputs for this week.
@@ -422,7 +499,8 @@ def calculate_all_outputs(week, temp, humidity, ventilation, stocking_density,
         week, temp, humidity, ventilation, stocking_density, crude_protein)
 
     ammonia_ppm = calculate_ammonia(
-        litter_moisture, temp, stocking_density, crude_protein, ventilation)
+        litter_moisture, temp, stocking_density, crude_protein, ventilation,
+        ammonia_carryover)
 
     heat_label, heat_score = calculate_heat_stress(week, temp, humidity)
 
@@ -509,6 +587,9 @@ def update_cumulative_state(week, outputs, inputs):
     if nh3 > 25:
         st.session_state.high_ammonia_weeks += 1
 
+    # Store this week's NH3 as carryover — 25 % will persist into next week's baseline
+    st.session_state.ammonia_carryover = nh3
+
     st.session_state.cumulative_birds_lost = clamp(
         st.session_state.cumulative_birds_lost + outputs["mortality"], 0, 60)
 
@@ -587,20 +668,57 @@ def generate_weekly_feedback(week, inputs, outputs,
             "birds are producing significant metabolic heat and CO₂. "
             "Underventilation causes ammonia and humidity to accumulate faster than in early weeks.")
 
-    # ── Ammonia ──────────────────────────────────────────────
-    if nh3 > 25:
+    # ── Ammonia — level + root cause ─────────────────────────
+    if nh3 >= 50:
         warnings.append(("error",
-            f"🚨 Ammonia: {nh3:.0f} ppm. Above 25 ppm, NH₃ destroys the respiratory cilia "
-            "that clear pathogens from airways, predisposing birds to Newcastle disease, "
-            "Infectious Bronchitis, and Mycoplasma. Eye lesions appear above 50 ppm."))
-    elif nh3 > 10:
+            f"🚨 Severe ammonia: {nh3:.0f} ppm. At this concentration birds experience "
+            "corneal burns, chronic respiratory inflammation, and sharply elevated mortality. "
+            "Immediate action is required — increase ventilation and address litter quality now."))
+    elif nh3 >= 30:
+        warnings.append(("error",
+            f"🚨 Poor air quality: {nh3:.0f} ppm. Above 25 ppm, NH₃ destroys respiratory cilia, "
+            "opening the door to Newcastle disease, Infectious Bronchitis, and Mycoplasma. "
+            "Growth rate and FCR are being significantly impaired this week."))
+    elif nh3 >= 20:
         warnings.append(("warning",
-            f"⚠️ Ammonia: {nh3:.0f} ppm. Slightly elevated — increase ventilation, reduce "
-            "stocking density, or evaluate dietary CP to bring this below 10 ppm."))
+            f"⚠️ Concerning ammonia: {nh3:.0f} ppm. Cilia function is impaired at this level. "
+            "Birds are experiencing sub-clinical respiratory stress that will reduce feed intake "
+            "and growth efficiency. Adjust ventilation and/or dietary CP."))
+    elif nh3 >= 10:
+        warnings.append(("warning",
+            f"⚠️ Acceptable but elevated ammonia: {nh3:.0f} ppm. "
+            "This is not yet damaging, but the trend matters — "
+            "if litter continues to accumulate moisture, levels will climb rapidly next week."))
     else:
         well_done.append(
-            f"Excellent air quality: ammonia at {nh3:.0f} ppm (safe target: < 10 ppm). "
-            "Clean air protects cilia, supports feed intake, and reduces respiratory disease risk.")
+            f"Excellent air quality: {nh3:.0f} ppm ammonia (target: < 10 ppm). "
+            "Clean air protects ciliary clearance, supports feed intake, and reduces disease risk.")
+
+    # Root-cause diagnosis — tell students WHY ammonia is at this level
+    if nh3 >= 20:
+        causes = []
+        if lm > 35:
+            causes.append(f"wet litter ({lm:.0f}%) is providing abundant substrate for urease bacteria")
+        if vent <= 3:
+            causes.append(f"low ventilation ({vent}/10) is trapping NH₃ inside the house instead of exhausting it")
+        if temp > 82 and lm > 28:
+            causes.append(f"warm temperature ({temp}°F) is accelerating ammonia volatilization from the moist litter surface")
+        if cp > OPTIMAL_CP[week] + 2:
+            causes.append(f"excess crude protein ({cp}% vs. {OPTIMAL_CP[week]}% target) is increasing uric acid excretion into the litter")
+        if st.session_state.get("ammonia_carryover", 0) > 20:
+            causes.append("residual NH₃ from last week is still re-volatilising from deep litter layers")
+        if causes:
+            cause_str = "; ".join(causes)
+            tradeoffs.append(f"Ammonia is elevated because: {cause_str}. "
+                             "Addressing the highest-impact factor first (usually ventilation or litter moisture) "
+                             "will produce the fastest improvement.")
+
+    # Positive reinforcement when ventilation is actively controlling NH3
+    if nh3 < 15 and vent >= 7 and lm > 28:
+        well_done.append(
+            f"Good use of ventilation ({vent}/10): even with moderately wet litter ({lm:.0f}%), "
+            "high air exchange kept ammonia at {nh3:.0f} ppm. "
+            "This illustrates why ventilation is the fastest lever for air quality management.")
 
     # ── Litter moisture ───────────────────────────────────────
     if lm > 40:
@@ -778,10 +896,11 @@ def init_session_state():
         "last_results":         None,
         "last_feedback":        None,
         # Delayed-consequence trackers
-        "stress_index":         0.0,   # 0–0.5; accumulates each week
-        "wet_litter_weeks":     0,     # count of weeks with litter moisture > 30 %
-        "high_ammonia_weeks":   0,     # count of weeks with ammonia > 25 ppm
+        "stress_index":          0.0,  # 0–0.5; accumulates each week
+        "wet_litter_weeks":      0,    # count of weeks with litter moisture > 30 %
+        "high_ammonia_weeks":    0,    # count of weeks with ammonia > 25 ppm
         "cumulative_birds_lost": 0.0,  # running sum of weekly mortality %
+        "ammonia_carryover":     0.0,  # previous week's NH3 level that persists
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -1240,6 +1359,7 @@ def main():
             wet_litter_weeks=st.session_state.wet_litter_weeks,
             high_ammonia_weeks=st.session_state.high_ammonia_weeks,
             cumulative_birds_lost=st.session_state.cumulative_birds_lost,
+            ammonia_carryover=st.session_state.ammonia_carryover,
         )
         feedback = generate_weekly_feedback(
             week=week,
